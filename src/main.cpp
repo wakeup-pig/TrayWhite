@@ -1,10 +1,12 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <UIAutomation.h>
 #include <cmath>
 #include <cstdlib>
 #include <string>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
@@ -72,6 +74,83 @@ double SampleTaskbarLuma() {
          + 0.7152 * Linear(GetGValue(c) / 255.0)
          + 0.0722 * Linear(GetBValue(c) / 255.0);
 }
+
+// Diagnostic only: enumerate the Windows UI Automation tree below Shell_TrayWnd.
+// This does not modify Explorer, XAML styles, or any system-tray colors.
+void InspectTaskbarUi() {
+    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitialize = SUCCEEDED(init);
+    IUIAutomation* automation = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&automation));
+    if (FAILED(hr) || !automation) {
+        Log(L"UIA inspection failed: could not create IUIAutomation.");
+        if (uninitialize) CoUninitialize();
+        return;
+    }
+
+    IUIAutomationElement* root = nullptr;
+    IUIAutomationCondition* condition = nullptr;
+    IUIAutomationElement* taskbar = nullptr;
+    VARIANT id;
+    VariantInit(&id);
+    id.vt = VT_BSTR;
+    id.bstrVal = SysAllocString(L"Shell_TrayWnd");
+
+    hr = automation->GetRootElement(&root);
+    if (SUCCEEDED(hr) && root)
+        hr = automation->CreatePropertyCondition(UIA_AutomationIdPropertyId, id, &condition);
+    if (SUCCEEDED(hr) && condition && root)
+        hr = root->FindFirst(TreeScope_Descendants, condition, &taskbar);
+    VariantClear(&id);
+
+    if (FAILED(hr) || !taskbar) {
+        Log(L"UIA inspection: Shell_TrayWnd was not found in the UI Automation tree.");
+    } else {
+        IUIAutomationCondition* all = nullptr;
+        IUIAutomationElementArray* elements = nullptr;
+        if (SUCCEEDED(automation->CreateTrueCondition(&all)) &&
+            SUCCEEDED(taskbar->FindAll(TreeScope_Descendants, all, &elements)) && elements) {
+            int count = 0;
+            elements->get_Length(&count);
+            Log(L"----- Taskbar UIA inspection begin -----");
+            wchar_t header[96]{};
+            swprintf_s(header, L"UIA descendant count: %d (logging at most 500)", count);
+            Log(header);
+            const int limit = count < 500 ? count : 500;
+            for (int i = 0; i < limit; ++i) {
+                IUIAutomationElement* element = nullptr;
+                if (FAILED(elements->GetElement(i, &element)) || !element) continue;
+                BSTR name = nullptr;
+                CONTROLTYPEID type = 0;
+                RECT rect{};
+                element->get_CurrentName(&name);
+                element->get_CurrentControlType(&type);
+                element->get_CurrentBoundingRectangle(&rect);
+                std::wstringstream line;
+                line << L"[" << i << L"] type=" << type
+                     << L" name=\"" << (name ? name : L"") << L"\""
+                     << L" rect=(" << rect.left << L"," << rect.top << L","
+                     << rect.right << L"," << rect.bottom << L")";
+                Log(line.str());
+                if (name) SysFreeString(name);
+                element->Release();
+            }
+            Log(L"----- Taskbar UIA inspection end -----");
+        } else {
+            Log(L"UIA inspection: failed to enumerate taskbar descendants.");
+        }
+        if (elements) elements->Release();
+        if (all) all->Release();
+    }
+
+    if (taskbar) taskbar->Release();
+    if (condition) condition->Release();
+    if (root) root->Release();
+    automation->Release();
+    if (uninitialize) CoUninitialize();
+    Log(L"UIA inspection finished. Review traywhite.log.");
+}
 void Paint(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC dc = BeginPaint(hwnd, &ps);
@@ -83,8 +162,8 @@ void Paint(HWND hwnd) {
         L"Mode: " + std::wstring(ModeName()) + L"\r\n"
         L"Startup registration: enabled by default\r\n\r\n"
         L"IMPORTANT: Native system tray recoloring is NOT implemented yet.\r\n"
-        L"This prototype samples a screen pixel for diagnostics only.\r\n\r\n"
-        L"Right-click the tray icon to change mode.\r\n"
+        L"Use 'Inspect taskbar UI' in the tray menu to collect UI Automation diagnostics.\r\n\r\n"
+        L"Right-click the tray icon to open the menu.\r\n"
         L"Log folder: " + DataDir();
     DrawTextW(dc, message.c_str(), -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK);
     EndPaint(hwnd, &ps);
@@ -95,6 +174,7 @@ void ShowMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::White ? MF_CHECKED : 0), 2, L"White");
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"Black");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 6, L"Inspect taskbar UI (diagnostic)");
     AppendMenuW(menu, MF_STRING, 4, L"Open log folder");
     AppendMenuW(menu, MF_STRING, 5, L"Exit");
     POINT p{};
@@ -107,6 +187,10 @@ void ShowMenu(HWND hwnd) {
     if (cmd == 3) SetMode(Mode::Black);
     if (cmd == 4) ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     if (cmd == 5) DestroyWindow(hwnd);
+    if (cmd == 6) {
+        InspectTaskbarUi();
+        ShellExecuteW(nullptr, L"open", (DataDir() + L"\\traywhite.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
