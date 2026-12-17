@@ -35,8 +35,24 @@ std::wstring DataDir() {
     return s;
 }
 void Log(const std::wstring& msg) {
-    std::wofstream f(DataDir() + L"\\traywhite.log", std::ios::app);
-    if (f) f << msg << L"\n";
+    const std::wstring path = DataDir() + L"\\traywhite.log";
+    std::error_code ec;
+    constexpr std::uintmax_t kMaxLogBytes = 1024 * 1024;
+    if (std::filesystem::exists(path, ec) &&
+        std::filesystem::file_size(path, ec) > kMaxLogBytes) {
+        const std::wstring backup = path + L".1";
+        std::filesystem::remove(backup, ec);
+        ec.clear();
+        std::filesystem::rename(path, backup, ec);
+    }
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::wofstream f(path, std::ios::app);
+    if (f) {
+        f << L"[" << now.wYear << L"-" << now.wMonth << L"-" << now.wDay
+          << L" " << now.wHour << L":" << now.wMinute << L":" << now.wSecond
+          << L"] " << msg << L"\n";
+    }
 }
 const wchar_t* ModeName() {
     switch (g_mode) {
@@ -227,6 +243,7 @@ void InspectSecondaryTaskbar(IUIAutomation* automation, HWND hwnd, int index) {
                  << L" class=\"" << (className ? className : L"") << L"\""
                  << L" id=\"" << (automationId ? automationId : L"") << L"\""
                  << L" framework=\"" << (frameworkId ? frameworkId : L"") << L"\""
+                 << L" offscreen=" << (isOffscreen ? 1 : 0)
                  << L" name=\"" << (name ? name : L"") << L"\""
                  << L" rect=(" << rect.left << L"," << rect.top << L","
                  << rect.right << L"," << rect.bottom << L")";
