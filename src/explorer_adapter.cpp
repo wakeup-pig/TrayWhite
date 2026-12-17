@@ -29,7 +29,7 @@ using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
 
-struct SavedForeground { TextBlock element{ nullptr }; Brush original{ nullptr }; };
+struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
 std::vector<SavedForeground> g_savedForegrounds;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
@@ -384,8 +384,14 @@ void WalkXamlTree(const UIElement& element, int depth, int& visited) {
 }
 
 bool HasSavedForeground(const TextBlock& element) {
-    for (const auto& saved : g_savedForegrounds) {
-        if (winrt::get_abi(saved.element) == winrt::get_abi(element)) return true;
+    for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
+        auto savedElement = it->element.get();
+        if (!savedElement) {
+            it = g_savedForegrounds.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(savedElement) == winrt::get_abi(element)) return true;
+        ++it;
     }
     return false;
 }
@@ -401,20 +407,33 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
                 if (text) {
                     if (mode == 0) {
                         for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
-                            if (winrt::get_abi(it->element) == winrt::get_abi(text)) {
-                                it->element.Foreground(it->original);
+                            auto savedElement = it->element.get();
+                            if (!savedElement) {
+                                it = g_savedForegrounds.erase(it);
+                                continue;
+                            }
+                            if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
+                                savedElement.Foreground(it->original);
                                 it = g_savedForegrounds.erase(it);
                                 ++changed;
                             } else ++it;
                         }
                     } else {
                         if (!HasSavedForeground(text))
-                            g_savedForegrounds.push_back({ text, text.Foreground() });
+                            g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
                         const winrt::Windows::UI::Color color = mode == 1
                             ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
                             : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-                        text.Foreground(SolidColorBrush(color));
-                        ++changed;
+                        auto currentBrush = text.Foreground().try_as<SolidColorBrush>();
+                        const bool alreadyCorrect = currentBrush &&
+                            currentBrush.Color().A == color.A &&
+                            currentBrush.Color().R == color.R &&
+                            currentBrush.Color().G == color.G &&
+                            currentBrush.Color().B == color.B;
+                        if (!alreadyCorrect) {
+                            text.Foreground(SolidColorBrush(color));
+                            ++changed;
+                        }
                     }
                 }
             }
