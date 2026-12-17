@@ -154,6 +154,77 @@ void LogSystemEnvironment() {
     Log(summary);
 }
 
+void InspectSecondaryTaskbar(IUIAutomation* automation, HWND hwnd, int index) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    wchar_t info[160]{};
+    swprintf_s(info, L"Secondary taskbar[%d] HWND=%p PID=%lu", index, hwnd, pid);
+    Log(info);
+    IUIAutomationElement* root = nullptr;
+    HRESULT hr = automation->ElementFromHandle(hwnd, &root);
+    if (FAILED(hr) || !root) {
+        Log(L"Secondary taskbar UIA: ElementFromHandle failed.");
+        return;
+    }
+    IUIAutomationCondition* all = nullptr;
+    IUIAutomationElementArray* elements = nullptr;
+    if (SUCCEEDED(automation->CreateTrueCondition(&all)) &&
+        SUCCEEDED(root->FindAll(TreeScope_Descendants, all, &elements)) && elements) {
+        int count = 0;
+        elements->get_Length(&count);
+        wchar_t header[128]{};
+        swprintf_s(header, L"Secondary taskbar[%d] UIA descendants: %d (logging at most 300)",
+                   index, count);
+        Log(header);
+        const int limit = count < 300 ? count : 300;
+        for (int i = 0; i < limit; ++i) {
+            IUIAutomationElement* element = nullptr;
+            if (FAILED(elements->GetElement(i, &element)) || !element) continue;
+            BSTR name = nullptr, className = nullptr, automationId = nullptr, frameworkId = nullptr;
+            CONTROLTYPEID type = 0;
+            RECT rect{};
+            element->get_CurrentName(&name);
+            element->get_CurrentClassName(&className);
+            element->get_CurrentAutomationId(&automationId);
+            element->get_CurrentFrameworkId(&frameworkId);
+            element->get_CurrentControlType(&type);
+            element->get_CurrentBoundingRectangle(&rect);
+            std::wstringstream line;
+            line << L"Secondary[" << index << L":" << i << L"] type=" << type
+                 << L" class=\"" << (className ? className : L"") << L"\""
+                 << L" id=\"" << (automationId ? automationId : L"") << L"\""
+                 << L" framework=\"" << (frameworkId ? frameworkId : L"") << L"\""
+                 << L" name=\"" << (name ? name : L"") << L"\""
+                 << L" rect=(" << rect.left << L"," << rect.top << L","
+                 << rect.right << L"," << rect.bottom << L")";
+            Log(line.str());
+            if (name) SysFreeString(name);
+            if (className) SysFreeString(className);
+            if (automationId) SysFreeString(automationId);
+            if (frameworkId) SysFreeString(frameworkId);
+            element->Release();
+        }
+    } else {
+        Log(L"Secondary taskbar UIA: descendant enumeration failed.");
+    }
+    if (elements) elements->Release();
+    if (all) all->Release();
+    root->Release();
+}
+
+struct SecondaryTaskbarContext { IUIAutomation* automation = nullptr; int count = 0; };
+BOOL CALLBACK InspectSecondaryTaskbarWindow(HWND hwnd, LPARAM parameter) {
+    auto* context = reinterpret_cast<SecondaryTaskbarContext*>(parameter);
+    if (!context || !context->automation) return TRUE;
+    wchar_t className[128]{};
+    GetClassNameW(hwnd, className, ARRAYSIZE(className));
+    if (wcscmp(className, L"Shell_SecondaryTrayWnd") == 0) {
+        ++context->count;
+        InspectSecondaryTaskbar(context->automation, hwnd, context->count);
+    }
+    return TRUE;
+}
+
 void InspectTaskbarUi() {
     Log(L"===== System environment begin =====");
     LogSystemEnvironment();
@@ -249,6 +320,12 @@ void InspectTaskbarUi() {
         if (elements) elements->Release();
         if (all) all->Release();
     }
+
+    SecondaryTaskbarContext secondaryContext{ automation, 0 };
+    EnumWindows(InspectSecondaryTaskbarWindow, reinterpret_cast<LPARAM>(&secondaryContext));
+    wchar_t secondarySummary[96]{};
+    swprintf_s(secondarySummary, L"Secondary taskbar windows inspected: %d", secondaryContext.count);
+    Log(secondarySummary);
 
     if (taskbar) taskbar->Release();
     automation->Release();
