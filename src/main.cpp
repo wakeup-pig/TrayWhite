@@ -581,6 +581,80 @@ void InspectTaskbarUi() {
     if (uninitialize) CoUninitialize();
     Log(L"UIA inspection finished. Review traywhite.log.");
 }
+bool ProbeExplorerXaml(HWND taskbar) {
+    if (!taskbar || !IsWindow(taskbar)) {
+        Log(L"XAML probe skipped: taskbar window is unavailable.");
+        return false;
+    }
+    DWORD processId = 0;
+    const DWORD threadId = GetWindowThreadProcessId(taskbar, &processId);
+    if (!threadId || !processId) {
+        Log(L"XAML probe skipped: taskbar thread could not be identified.");
+        return false;
+    }
+    wchar_t executablePath[MAX_PATH]{};
+    const DWORD pathLength = GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
+    if (!pathLength || pathLength >= ARRAYSIZE(executablePath)) {
+        Log(L"XAML probe skipped: executable path could not be resolved.");
+        return false;
+    }
+    std::wstring adapterPath(executablePath);
+    const size_t separator = adapterPath.find_last_of(L"\\/");
+    if (separator == std::wstring::npos) {
+        Log(L"XAML probe skipped: executable directory could not be resolved.");
+        return false;
+    }
+    adapterPath.resize(separator + 1);
+    adapterPath += L"TrayWhiteExplorerAdapter.dll";
+    HMODULE adapter = LoadLibraryW(adapterPath.c_str());
+    if (!adapter) {
+        const DWORD error = GetLastError();
+        std::wstringstream line;
+        line << L"XAML probe skipped: adapter DLL could not be loaded, error=" << error << L".";
+        Log(line.str());
+        return false;
+    }
+    auto hookProc = reinterpret_cast<HOOKPROC>(GetProcAddress(adapter, "TrayWhiteExplorerHook"));
+    if (!hookProc) {
+        Log(L"XAML probe skipped: adapter hook export was not found.");
+        FreeLibrary(adapter);
+        return false;
+    }
+    HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, adapter, threadId);
+    if (!hook) {
+        const DWORD error = GetLastError();
+        std::wstringstream line;
+        line << L"XAML probe skipped: Explorer thread hook installation failed, error=" << error << L".";
+        Log(line.str());
+        FreeLibrary(adapter);
+        return false;
+    }
+    const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ReadOnlyProbe.v1");
+    DWORD_PTR messageResult = 0;
+    const BOOL sent = probeMessage && SendMessageTimeoutW(
+        taskbar, probeMessage, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &messageResult);
+    UnhookWindowsHookEx(hook);
+    FreeLibrary(adapter);
+    if (!sent) {
+        const DWORD error = GetLastError();
+        std::wstringstream line;
+        line << L"XAML probe message was not completed; error=" << error << L".";
+        Log(line.str());
+        return false;
+    }
+    Log(L"Read-only Explorer XAML probe message completed. Check adapter entries in traywhite.log.");
+    return true;
+}
+
+void ProbeAllTaskbarXaml() {
+    HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (primary) ProbeExplorerXaml(primary);
+    HWND after = nullptr;
+    while ((after = FindWindowExW(nullptr, after, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        ProbeExplorerXaml(after);
+    }
+}
+
 void AddTrayIcon() {
     if (!g_hwnd) return;
     Shell_NotifyIconW(NIM_ADD, &g_nid);
@@ -610,6 +684,7 @@ void ShowMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"Black");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 6, L"Inspect taskbar UI (diagnostic)");
+    AppendMenuW(menu, MF_STRING, 7, L"Inspect native taskbar XAML (read-only)");
     AppendMenuW(menu, MF_STRING, 4, L"Open log folder");
     AppendMenuW(menu, MF_STRING, 5, L"Exit");
     POINT p{};
@@ -624,6 +699,11 @@ void ShowMenu(HWND hwnd) {
     if (cmd == 5) DestroyWindow(hwnd);
     if (cmd == 6) {
         InspectTaskbarUi();
+        ShellExecuteW(nullptr, L"open", (DataDir() + L"\\traywhite.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    if (cmd == 7) {
+        Log(L"Starting one-shot, read-only Explorer XAML inspection.");
+        ProbeAllTaskbarXaml();
         ShellExecuteW(nullptr, L"open", (DataDir() + L"\\traywhite.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
