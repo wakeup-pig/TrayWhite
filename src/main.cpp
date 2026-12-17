@@ -17,6 +17,7 @@ constexpr UINT_PTR kTimer = 1001;
 enum class Mode { Auto, White, Black };
 Mode g_mode = Mode::Auto;
 HWND g_hwnd = nullptr;
+UINT g_taskbarCreatedMessage = 0;
 NOTIFYICONDATAW g_nid{};
 
 std::wstring DataDir() {
@@ -200,6 +201,11 @@ void InspectTaskbarUi() {
     if (uninitialize) CoUninitialize();
     Log(L"UIA inspection finished. Review traywhite.log.");
 }
+void AddTrayIcon() {
+    if (!g_hwnd) return;
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
 void Paint(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC dc = BeginPaint(hwnd, &ps);
@@ -242,9 +248,15 @@ void ShowMenu(HWND hwnd) {
     }
 }
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_taskbarCreatedMessage && msg == g_taskbarCreatedMessage) {
+        AddTrayIcon();
+        Log(L"Explorer taskbar recreated; notification icon registered again.");
+        return 0;
+    }
     switch (msg) {
     case WM_CREATE:
         g_hwnd = hwnd;
+        g_taskbarCreatedMessage = RegisterWindowMessageW(L\"TaskbarCreated\");
         g_nid = {};
         g_nid.cbSize = sizeof(g_nid);
         g_nid.hWnd = hwnd;
@@ -253,7 +265,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uCallbackMessage = WM_TRAY;
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite - prototype", ARRAYSIZE(g_nid.szTip));
-        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        AddTrayIcon();
         SetTimer(hwnd, kTimer, 1500, nullptr);
         SetStartup(true);
         Log(L"Started. Native tray recoloring is not implemented in this build.");
