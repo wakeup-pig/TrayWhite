@@ -123,51 +123,30 @@ double SampleTaskbarLuma() {
     HDC dc = GetDC(nullptr);
     if (!dc) return -1.0;
 
-    // Sample a sparse grid over the actual taskbar surface. A median is used
-    // so a few app/system icons do not dominate the background estimate.
-    constexpr int xParts[] = { 10, 30, 50, 70, 90 };
+    // Nine-point sparse sampling keeps the median robust while reducing
+    // per-tick GDI calls. Avoid disk logging in this latency-sensitive path.
+    constexpr int xParts[] = { 15, 50, 85 };
     constexpr int yParts[] = { 25, 50, 75 };
-    double values[15]{};
+    double values[9]{};
     int count = 0;
-    std::wstringstream sampleReport;
-    sampleReport << L"Taskbar sample rect=(" << rect.left << L"," << rect.top
-                 << L"," << rect.right << L"," << rect.bottom << L") grid=";
     for (int yp : yParts) {
         for (int xp : xParts) {
             const int x = rect.left + (width * xp) / 100;
             const int y = rect.top + (height * yp) / 100;
             const COLORREF pixel = GetPixel(dc, x, y);
-            if (pixel == CLR_INVALID) {
-                sampleReport << L" [" << x << L"," << y << L"]=INVALID";
-                continue;
-            }
+            if (pixel == CLR_INVALID) continue;
             const double luminance =
                 0.2126 * Linear(GetRValue(pixel) / 255.0) +
                 0.7152 * Linear(GetGValue(pixel) / 255.0) +
                 0.0722 * Linear(GetBValue(pixel) / 255.0);
             values[count++] = luminance;
-            sampleReport << L" [" << x << L"," << y << L"]=RGB("
-                         << static_cast<unsigned>(GetRValue(pixel)) << L","
-                         << static_cast<unsigned>(GetGValue(pixel)) << L","
-                         << static_cast<unsigned>(GetBValue(pixel)) << L")";
         }
     }
     ReleaseDC(nullptr, dc);
-    if (count < 5) {
-        Log(L"Taskbar sampling produced fewer than five valid desktop pixels.");
-        return -1.0;
-    }
+    if (count < 5) return -1.0;
 
     std::sort(values, values + count);
-    const double median = values[count / 2];
-    sampleReport << L" valid=" << count << L"/15 median=" << median;
-    static std::wstring lastSampleReport;
-    const std::wstring report = sampleReport.str();
-    if (report != lastSampleReport) {
-        Log(report);
-        lastSampleReport = report;
-    }
-    return median;
+    return values[count / 2];
 }
 
 Mode ChooseAutoContrastMode(double luminance) {
@@ -178,9 +157,8 @@ Mode ChooseAutoContrastMode(double luminance) {
 void UpdateAutoContrastMode(double luminance) {
     if (luminance < 0.0) return;
 
-    // Hysteresis prevents threshold chatter: once White, require a clearly
-    // bright surface to switch to Black; once Black, require a clearly dark
-    // surface to switch to White. Two consecutive 50 ms samples confirm it.
+    // Hysteresis prevents threshold chatter. Two consecutive 25 ms samples
+    // provide quick confirmation without a fixed debounce delay.
     constexpr double kSwitchToBlackLuminance = 0.44;
     constexpr double kSwitchToWhiteLuminance = 0.36;
     constexpr unsigned int kRequiredStableSamples = 2;
@@ -869,7 +847,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite - experimental clock text coloring", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
-        SetTimer(hwnd, kTimer, 50, nullptr);
+        SetTimer(hwnd, kTimer, 25, nullptr);
         SetStartup(true);
         wchar_t executablePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
