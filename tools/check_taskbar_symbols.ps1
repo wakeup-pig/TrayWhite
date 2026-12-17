@@ -61,18 +61,27 @@ try {
 
         $publicDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-publics.txt"
         $prettyDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-pretty.txt"
+        $prettyGlobalsFile = Join-Path $env:RUNNER_TEMP "taskbar-pretty-globals.txt"
         & $llvmPath dump -publics $outFile 2>&1 | Out-File -FilePath $publicDumpFile -Encoding utf8
         & $llvmPath pretty -classes -include-types="CTaskBand|CSecondaryTaskBand|TaskbarHost" $outFile 2>&1 |
             Out-File -FilePath $prettyDumpFile -Encoding utf8
+        & $llvmPath pretty -globals -include-symbols="CTaskBand|CSecondaryTaskBand|TaskbarHost|_Ref_count_base" $outFile 2>&1 |
+            Out-File -FilePath $prettyGlobalsFile -Encoding utf8
 
         $typeMatches = @(Select-String -Path $typeDumpFile -Pattern "CTaskBand|CSecondaryTaskBand|TaskbarHost" |
             Select-Object -First 24)
         $prettyMatches = @(Select-String -Path $prettyDumpFile -Pattern "CTaskBand|CSecondaryTaskBand|TaskbarHost" |
             Select-Object -First 24)
+        $prettyGlobalMatches = @(Select-String -Path $prettyGlobalsFile -Pattern "GetTaskbarHost|FrameHeight|_Decref|vftable" |
+            Select-Object -First 32)
         Write-Host "PDB_TASKBAR_TYPES_FOUND=$($typeMatches.Count -gt 0)"
         Write-Host "PDB_PRETTY_TASKBAR_TYPES_FOUND=$($prettyMatches.Count -gt 0)"
         foreach ($line in $prettyMatches) {
-            Write-Host "  $($line.Line)"
+            Write-Host "  TYPE $($line.Line)"
+        }
+        Write-Host "PDB_PRETTY_TASKBAR_GLOBALS_FOUND=$($prettyGlobalMatches.Count -gt 0)"
+        foreach ($line in $prettyGlobalMatches) {
+            Write-Host "  SYMBOL $($line.Line)"
         }
 
         $targetMethods = @(
