@@ -79,6 +79,29 @@ double SampleTaskbarLuma() {
 
 // Diagnostic only: enumerate the Windows UI Automation tree below Shell_TrayWnd.
 // This does not modify Explorer, XAML styles, or any system-tray colors.
+struct ChildWindowLogContext { int count = 0; };
+
+BOOL CALLBACK LogTaskbarChildWindow(HWND hwnd, LPARAM parameter) {
+    auto* context = reinterpret_cast<ChildWindowLogContext*>(parameter);
+    if (!context || context->count >= 100) return FALSE;
+    ++context->count;
+    wchar_t className[256]{};
+    wchar_t title[256]{};
+    GetClassNameW(hwnd, className, ARRAYSIZE(className));
+    GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    RECT rect{};
+    GetWindowRect(hwnd, &rect);
+    std::wstringstream line;
+    line << L"HWND child[" << context->count << L"] class=\"" << className
+         << L"\" title=\"" << title << L"\" pid=" << pid
+         << L" rect=(" << rect.left << L"," << rect.top << L","
+         << rect.right << L"," << rect.bottom << L")";
+    Log(line.str());
+    return TRUE;
+}
+
 void InspectTaskbarUi() {
     HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool uninitialize = SUCCEEDED(init);
@@ -100,6 +123,12 @@ void InspectTaskbarUi() {
         swprintf_s(windowInfo, L"Shell_TrayWnd HWND=%p PID=%lu",
                    taskbarHwnd, taskbarPid);
         Log(windowInfo);
+        ChildWindowLogContext childContext{};
+        EnumChildWindows(taskbarHwnd, LogTaskbarChildWindow,
+                         reinterpret_cast<LPARAM>(&childContext));
+        wchar_t childSummary[96]{};
+        swprintf_s(childSummary, L"Child HWND count logged: %d", childContext.count);
+        Log(childSummary);
         hr = automation->ElementFromHandle(taskbarHwnd, &taskbar);
     } else {
         hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
