@@ -1,0 +1,409 @@
+#include <windows.h>
+#include <winver.h>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <sstream>
+#include <vector>
+#include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/base.h>
+#include "taskbar_symbols.generated.h"
+
+using winrt::Windows::UI::Xaml::FrameworkElement;
+using winrt::Windows::UI::Xaml::UIElement;
+using winrt::Windows::UI::Xaml::XamlRoot;
+using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
+
+namespace {
+constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ReadOnlyProbe.v1";
+constexpr wchar_t kLogFolderName[] = L"TrayWhite";
+constexpr wchar_t kLogFileName[] = L"traywhite.log";
+
+void Log(const std::wstring& message) {
+    wchar_t localAppData[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
+    if (length == 0 || length >= ARRAYSIZE(localAppData)) return;
+
+    std::wstring folder = localAppData;
+    folder += L"\\";
+    folder += kLogFolderName;
+    CreateDirectoryW(folder.c_str(), nullptr);
+
+    std::wstring path = folder + L"\\" + kLogFileName;
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t line[2048]{};
+    swprintf_s(line, L"[ExplorerAdapter %04u-%02u-%02u %02u:%02u:%02u] %s\r\n",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+        message.c_str());
+
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes > 1) {
+        std::vector<char> utf8(static_cast<size_t>(bytes));
+        WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8.data(), bytes, nullptr, nullptr);
+        DWORD written = 0;
+        WriteFile(file, utf8.data(), static_cast<DWORD>(bytes - 1), &written, nullptr);
+    }
+    CloseHandle(file);
+}
+
+bool IsReadable(const void* address, size_t bytes) {
+    if (!address || bytes == 0) return false;
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info) ||
+        info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    const DWORD protection = info.Protect & 0xff;
+    const bool readable = protection == PAGE_READONLY ||
+        protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+        protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
+        protection == PAGE_EXECUTE_WRITECOPY;
+    if (!readable) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(address);
+    const auto region = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+    return start >= region && bytes <= info.RegionSize - (start - region);
+}
+
+bool RvaInSection(HMODULE module, DWORD rva, bool requireExecutable) {
+    if (!module) return false;
+    const auto* base = reinterpret_cast<const BYTE*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (!IsReadable(dos, sizeof(*dos)) || dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew <= 0) return false;
+
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (!IsReadable(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        rva >= nt->OptionalHeader.SizeOfImage) return false;
+
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const DWORD begin = sections[i].VirtualAddress;
+        const DWORD span = max(sections[i].Misc.VirtualSize, sections[i].SizeOfRawData);
+        if (rva >= begin && rva - begin < span) {
+            const bool executable = (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+            return executable == requireExecutable;
+        }
+    }
+    return false;
+}
+
+bool TaskbarPdbMatches(HMODULE module) {
+    if (!traywhite::symbols::kAvailable) {
+        Log(L"Read-only probe refused: generated taskbar symbol metadata is unavailable.");
+        return false;
+    }
+    if (!module) {
+        Log(L"Read-only probe refused: taskbar.dll is not loaded in Explorer.");
+        return false;
+    }
+
+    const auto* base = reinterpret_cast<const BYTE*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (!IsReadable(dos, sizeof(*dos)) || dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew <= 0) {
+        Log(L"Read-only probe refused: invalid taskbar.dll DOS header.");
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (!IsReadable(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DEBUG) {
+        Log(L"Read-only probe refused: unsupported taskbar.dll PE image.");
+        return false;
+    }
+
+    const auto& debugDirectory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    if (!debugDirectory.VirtualAddress ||
+        debugDirectory.Size < sizeof(IMAGE_DEBUG_DIRECTORY) ||
+        debugDirectory.VirtualAddress >= nt->OptionalHeader.SizeOfImage) {
+        Log(L"Read-only probe refused: taskbar.dll has no valid debug directory.");
+        return false;
+    }
+    const auto* entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(
+        base + debugDirectory.VirtualAddress);
+    const size_t count = debugDirectory.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW ||
+            entries[i].AddressOfRawData >= nt->OptionalHeader.SizeOfImage ||
+            entries[i].SizeOfData < 24) continue;
+        const BYTE* cv = base + entries[i].AddressOfRawData;
+        if (!IsReadable(cv, 24)) continue;
+        DWORD signature = 0;
+        std::memcpy(&signature, cv, sizeof(signature));
+        if (signature != 0x53445352) continue;
+
+        GUID actualGuid{};
+        DWORD actualAge = 0;
+        std::memcpy(&actualGuid, cv + 4, sizeof(actualGuid));
+        std::memcpy(&actualAge, cv + 20, sizeof(actualAge));
+        GUID expectedGuid{};
+        const HRESULT parse = CLSIDFromString(traywhite::symbols::kPdbGuid, &expectedGuid);
+        const bool matches = SUCCEEDED(parse) &&
+            IsEqualGUID(actualGuid, expectedGuid) &&
+            actualAge == traywhite::symbols::kPdbAge;
+        Log(matches
+            ? L"taskbar.dll PDB identity matches generated symbol metadata."
+            : L"Read-only probe refused: taskbar.dll PDB GUID/Age mismatch.");
+        return matches;
+    }
+
+    Log(L"Read-only probe refused: no RSDS CodeView record in taskbar.dll.");
+    return false;
+}
+
+bool SafeReadPointer(const void* address, void** value) {
+    if (!value || !IsReadable(address, sizeof(void*))) return false;
+    __try {
+        *value = *reinterpret_cast<void* const*>(address);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void* FindTaskBandInterface(HWND taskbarWindow, std::uintptr_t vtableRva) {
+    HWND taskSwitchWindow = reinterpret_cast<HWND>(
+        GetPropW(taskbarWindow, L"TaskbandHWND"));
+    if (!taskSwitchWindow) {
+        Log(L"TaskbandHWND property was not found.");
+        return nullptr;
+    }
+
+    void* taskBand = reinterpret_cast<void*>(GetWindowLongPtrW(taskSwitchWindow, 0));
+    if (!IsReadable(taskBand, sizeof(void*))) {
+        Log(L"Taskband object pointer is not readable.");
+        return nullptr;
+    }
+
+    HMODULE module = GetModuleHandleW(L"taskbar.dll");
+    const void* expectedVtable = reinterpret_cast<const BYTE*>(module) + vtableRva;
+    void* cursor = taskBand;
+    for (int i = 0; i < 20; ++i) {
+        void* currentVtable = nullptr;
+        if (!SafeReadPointer(cursor, &currentVtable)) break;
+        if (currentVtable == expectedVtable) {
+            std::wstringstream line;
+            line << L"Taskband interface found at object offset " << (i * sizeof(void*))
+                 << L"; object=" << cursor << L"; vtable=" << currentVtable;
+            Log(line.str());
+            return cursor;
+        }
+        cursor = static_cast<void**>(cursor) + 1;
+    }
+    Log(L"Matching taskband interface vtable was not found in the first 20 pointer slots.");
+    return nullptr;
+}
+
+bool SafeGetTaskbarHost(void* interfacePointer, std::uintptr_t functionRva, void** sharedPair) {
+    using GetTaskbarHostFn = void* (WINAPI*)(void*, void**);
+    if (!interfacePointer || !sharedPair) return false;
+    HMODULE module = GetModuleHandleW(L"taskbar.dll");
+    auto function = reinterpret_cast<GetTaskbarHostFn>(
+        reinterpret_cast<BYTE*>(module) + functionRva);
+    __try {
+        function(interfacePointer, sharedPair);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log(L"GetTaskbarHost call raised a structured exception; probe stopped safely.");
+        return false;
+    }
+}
+
+bool SafeReadFrameElementOffset(std::uintptr_t functionRva, size_t* offset) {
+    if (!offset) return false;
+    HMODULE module = GetModuleHandleW(L"taskbar.dll");
+    const BYTE* code = reinterpret_cast<const BYTE*>(module) + functionRva;
+    if (!IsReadable(code, 8)) return false;
+    // Build-specific x64 prologue pattern used by the matching public taskbar mod.
+    if (code[0] != 0x48 || code[1] != 0x83 || code[2] != 0xEC ||
+        code[4] != 0x48 || code[5] != 0x83 || code[6] != 0xC1 ||
+        code[7] < 0x10 || code[7] > 0x7F) {
+        Log(L"TaskbarHost::FrameHeight prologue does not match the expected x64 pattern.");
+        return false;
+    }
+    *offset = code[7];
+    std::wstringstream line;
+    line << L"TaskbarHost element IUnknown offset derived from FrameHeight prologue: 0x"
+         << std::hex << *offset;
+    Log(line.str());
+    return true;
+}
+
+bool SafeDecref(void* controlBlock, std::uintptr_t functionRva) {
+    using DecrefFn = void (WINAPI*)(void*);
+    if (!controlBlock) return true;
+    HMODULE module = GetModuleHandleW(L"taskbar.dll");
+    auto function = reinterpret_cast<DecrefFn>(
+        reinterpret_cast<BYTE*>(module) + functionRva);
+    __try {
+        function(controlBlock);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log(L"Shared pointer control-block release raised a structured exception.");
+        return false;
+    }
+}
+
+void WalkXamlTree(const UIElement& element, int depth, int& visited) {
+    if (depth > 28 || visited >= 600) return;
+    ++visited;
+    try {
+        auto frameworkElement = element.try_as<FrameworkElement>();
+        if (frameworkElement) {
+            const auto name = frameworkElement.Name();
+            const auto className = winrt::get_class_name(frameworkElement);
+            std::wstringstream line;
+            line << L"XAML[" << visited << L"] depth=" << depth
+                 << L" class=\"" << className.c_str()
+                 << L"\" name=\"" << name.c_str() << L"\""
+                 << L" size=" << frameworkElement.ActualWidth()
+                 << L"x" << frameworkElement.ActualHeight();
+            Log(line.str());
+        }
+
+        const int childCount = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < childCount && visited < 600; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) WalkXamlTree(child, depth + 1, visited);
+        }
+    } catch (const winrt::hresult_error& error) {
+        std::wstringstream line;
+        line << L"XAML tree traversal HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        Log(L"XAML tree traversal raised an unexpected C++ exception.");
+    }
+}
+
+void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
+    Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
+                  : L"----- Primary taskbar XAML probe begin -----");
+    if (!traywhite::symbols::kAvailable) {
+        Log(L"Probe refused: no build-matched symbol table was generated.");
+        return;
+    }
+
+    HMODULE module = GetModuleHandleW(L"taskbar.dll");
+    if (!TaskbarPdbMatches(module)) return;
+
+    const std::uintptr_t vtableRva = secondary
+        ? traywhite::symbols::kCSecondaryTaskBandVtable
+        : traywhite::symbols::kCTaskBandVtable;
+    const std::uintptr_t getterRva = secondary
+        ? traywhite::symbols::kCSecondaryTaskBandGetTaskbarHost
+        : traywhite::symbols::kCTaskBandGetTaskbarHost;
+
+    if (!RvaInSection(module, static_cast<DWORD>(vtableRva), false) ||
+        !RvaInSection(module, static_cast<DWORD>(getterRva), true) ||
+        !RvaInSection(module, static_cast<DWORD>(traywhite::symbols::kTaskbarHostFrameHeight), true) ||
+        !RvaInSection(module, static_cast<DWORD>(traywhite::symbols::kRefCountBaseDecref), true)) {
+        Log(L"Probe refused: one or more generated RVAs do not belong to expected PE sections.");
+        return;
+    }
+
+    void* taskBandInterface = FindTaskBandInterface(taskbarWindow, vtableRva);
+    if (!taskBandInterface) return;
+
+    void* sharedPair[2]{};
+    if (!SafeGetTaskbarHost(taskBandInterface, getterRva, sharedPair) ||
+        !sharedPair[0] || !sharedPair[1]) {
+        Log(L"GetTaskbarHost did not return a valid shared_ptr pair.");
+        return;
+    }
+
+    size_t elementOffset = 0;
+    if (!SafeReadFrameElementOffset(traywhite::symbols::kTaskbarHostFrameHeight, &elementOffset)) {
+        SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+        return;
+    }
+
+    IUnknown* elementUnknown = nullptr;
+    const auto elementAddress = static_cast<BYTE*>(sharedPair[0]) + elementOffset;
+    if (!SafeReadPointer(elementAddress, reinterpret_cast<void**>(&elementUnknown)) ||
+        !elementUnknown) {
+        Log(L"TaskbarHost element IUnknown pointer is not readable.");
+        SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+        return;
+    }
+
+    try {
+        FrameworkElement taskbarElement{ nullptr };
+        const HRESULT query = elementUnknown->QueryInterface(
+            winrt::guid_of<FrameworkElement>(), winrt::put_abi(taskbarElement));
+        if (FAILED(query) || !taskbarElement) {
+            std::wstringstream line;
+            line << L"Taskbar element QueryInterface failed: 0x" << std::hex
+                 << static_cast<unsigned long>(query);
+            Log(line.str());
+            SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+            return;
+        }
+
+        XamlRoot root = taskbarElement.XamlRoot();
+        SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+        sharedPair[1] = nullptr;
+        if (!root) {
+            Log(L"Taskbar FrameworkElement returned a null XamlRoot.");
+            return;
+        }
+
+        Log(L"XamlRoot acquired successfully; no XAML properties were modified.");
+        UIElement content = root.Content();
+        if (!content) {
+            Log(L"XamlRoot.Content is null.");
+            return;
+        }
+        int visited = 0;
+        WalkXamlTree(content, 0, visited);
+        std::wstringstream summary;
+        summary << L"XAML elements visited: " << visited;
+        Log(summary.str());
+    } catch (const winrt::hresult_error& error) {
+        SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+        std::wstringstream line;
+        line << L"XAML Root acquisition failed: HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+        Log(L"XAML Root acquisition failed with an unexpected exception.");
+    }
+    Log(secondary ? L"----- Secondary taskbar XAML probe end -----"
+                  : L"----- Primary taskbar XAML probe end -----");
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
+    int code, WPARAM wParam, LPARAM lParam) {
+    if (code >= 0 && lParam) {
+        const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
+        const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
+        if (probeMessage && call->message == probeMessage) {
+            DWORD processId = 0;
+            GetWindowThreadProcessId(call->hwnd, &processId);
+            if (processId == GetCurrentProcessId()) {
+                ProbeTaskbar(call->hwnd, false);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(instance);
+    }
+    return TRUE;
+}
