@@ -61,6 +61,17 @@ void Log(const std::wstring& msg) {
           << L"] " << msg << L"\n";
     }
 }
+std::wstring OneLine(const wchar_t* value) {
+    if (!value) return L"";
+    std::wstring result(value);
+    for (auto& ch : result) {
+        if (ch == L'\\r' || ch == L'\\n' || ch == L'\\t' ||
+            (ch >= 0 && ch < 0x20)) {
+            ch = L' ';
+        }
+    }
+    return result;
+}
 const wchar_t* ModeName() {
     switch (g_mode) {
     case Mode::White: return L"White";
@@ -160,8 +171,8 @@ BOOL CALLBACK LogTaskbarChildWindow(HWND hwnd, LPARAM parameter) {
     RECT rect{};
     GetWindowRect(hwnd, &rect);
     std::wstringstream line;
-    line << L"HWND child[" << context->count << L"] class=\"" << className
-         << L"\" title=\"" << title << L"\" pid=" << pid
+    line << L"HWND child[" << context->count << L"] class=\"" << OneLine(className)
+         << L"\" title=\"" << OneLine(title) << L"\" pid=" << pid
          << L" rect=(" << rect.left << L"," << rect.top << L","
          << rect.right << L"," << rect.bottom << L")";
     Log(line.str());
@@ -410,11 +421,11 @@ void InspectSecondaryTaskbar(IUIAutomation* automation, HWND hwnd, int index) {
             element->get_CurrentBoundingRectangle(&rect);
             std::wstringstream line;
             line << L"Secondary[" << index << L":" << i << L"] type=" << type
-                 << L" class=\"" << (className ? className : L"") << L"\""
-                 << L" id=\"" << (automationId ? automationId : L"") << L"\""
-                 << L" framework=\"" << (frameworkId ? frameworkId : L"") << L"\""
+                 << L" class=\"" << OneLine(className ? className : L"") << L"\""
+                 << L" id=\"" << OneLine(automationId ? automationId : L"") << L"\""
+                 << L" framework=\"" << OneLine(frameworkId ? frameworkId : L"") << L"\""
                  << L" offscreen=" << (isOffscreen ? 1 : 0)
-                 << L" name=\"" << (name ? name : L"") << L"\""
+                 << L" name=\"" << OneLine(name ? name : L"") << L"\""
                  << L" rect=(" << rect.left << L"," << rect.top << L","
                  << rect.right << L"," << rect.bottom << L")";
             Log(line.str());
@@ -520,10 +531,10 @@ void InspectTaskbarUi() {
                      << L" pid=" << processId
                      << L" control=" << (isControl ? 1 : 0)
                      << L" content=" << (isContent ? 1 : 0)
-                     << L" class=\"" << (className ? className : L"") << L"\""
-                     << L" id=\"" << (automationId ? automationId : L"") << L"\""
-                     << L" framework=\"" << (frameworkId ? frameworkId : L"") << L"\""
-                     << L" name=\"" << (name ? name : L"") << L"\""
+                     << L" class=\"" << OneLine(className ? className : L"") << L"\""
+                     << L" id=\"" << OneLine(automationId ? automationId : L"") << L"\""
+                     << L" framework=\"" << OneLine(frameworkId ? frameworkId : L"") << L"\""
+                     << L" name=\"" << OneLine(name ? name : L"") << L"\""
                      << L" rect=(" << rect.left << L"," << rect.top << L","
                      << rect.right << L"," << rect.bottom << L")";
                 Log(line.str());
