@@ -1,0 +1,39 @@
+param(
+    [string]$PdbName = "Taskbar.pdb",
+    [string]$Guid = "{786A3A16-1D8F-A48D-74B7-D7EE48508A9D}",
+    [int]$Age = 1
+)
+
+$ErrorActionPreference = "Stop"
+$symbolIndex = (($Guid -replace "[^0-9A-Fa-f]", "").ToUpperInvariant()) + $Age.ToString("X")
+$uri = "https://msdl.microsoft.com/download/symbols/$PdbName/$symbolIndex/$PdbName"
+$outFile = Join-Path $env:RUNNER_TEMP $PdbName
+
+Write-Host "Checking Microsoft public symbol server for target Taskbar PDB."
+Write-Host "PDB: $PdbName"
+Write-Host "GUID: $Guid"
+Write-Host "Age: $Age"
+Write-Host "Symbol index: $symbolIndex"
+Write-Host "URL: $uri"
+
+try {
+    Invoke-WebRequest -Uri $uri -OutFile $outFile -UseBasicParsing
+    $file = Get-Item $outFile
+    if ($file.Length -lt 4096) {
+        throw "Downloaded PDB is unexpectedly small ($($file.Length) bytes)."
+    }
+    Write-Host "TASKBAR_PDB_AVAILABLE=true"
+    Write-Host "Downloaded PDB size: $($file.Length) bytes"
+    Write-Host "This confirms availability only; symbol names and offsets still require validation."
+} catch {
+    $status = $null
+    if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+        $status = [int]$_.Exception.Response.StatusCode
+    }
+    Write-Host "TASKBAR_PDB_AVAILABLE=false"
+    if ($status) {
+        Write-Host "HTTP status: $status"
+    }
+    Write-Host "Symbol lookup result: $($_.Exception.Message)"
+    Write-Host "The build remains successful; the runtime adapter must fail closed if matching symbols cannot be resolved."
+}
