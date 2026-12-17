@@ -172,12 +172,49 @@ double SampleTaskbarLuma() {
 
 Mode ChooseAutoContrastMode(double luminance) {
     if (luminance < 0.0) return g_autoContrastMode;
+    return luminance >= 0.40 ? Mode::Black : Mode::White;
+}
 
-    // Use one threshold in both directions so Auto responds on the next
-    // 100 ms sampling tick instead of waiting for a hysteresis band.
-    g_autoContrastMode = luminance >= 0.40 ? Mode::Black : Mode::White;
-    g_autoInitialized = true;
-    return g_autoContrastMode;
+void UpdateAutoContrastMode(double luminance) {
+    if (luminance < 0.0) return;
+
+    // A brief stability window filters rapid taskbar luminance reversals
+    // (for example, repeated Show Desktop clicks) without slowing normal
+    // desktop/full-screen transitions excessively.
+    constexpr ULONGLONG kAutoSwitchDebounceMs = 200;
+    static Mode pendingMode = Mode::Auto;
+    static ULONGLONG pendingSince = 0;
+
+    const Mode target = ChooseAutoContrastMode(luminance);
+    const ULONGLONG now = GetTickCount64();
+
+    if (!g_autoInitialized) {
+        g_autoContrastMode = target;
+        g_autoInitialized = true;
+        pendingMode = Mode::Auto;
+        pendingSince = 0;
+        return;
+    }
+
+    if (target == g_autoContrastMode) {
+        pendingMode = Mode::Auto;
+        pendingSince = 0;
+        return;
+    }
+
+    if (pendingMode != target) {
+        pendingMode = target;
+        pendingSince = now;
+        return;
+    }
+
+    if (now - pendingSince >= kAutoSwitchDebounceMs) {
+        g_autoContrastMode = target;
+        pendingMode = Mode::Auto;
+        pendingSince = 0;
+        Log(std::wstring(L"Auto contrast state stabilized; switching to: ") +
+            (target == Mode::White ? L"White" : L"Black") + L".");
+    }
 }
 
 // Diagnostic only: enumerate the Windows UI Automation tree below Shell_TrayWnd.
@@ -845,13 +882,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_lastLoggedLuma = value;
         }
         if (g_mode == Mode::Auto && value >= 0.0) {
-            const Mode target = ChooseAutoContrastMode(value);
-            static Mode lastReportedTarget = Mode::Auto;
-            if (target != lastReportedTarget) {
+            const Mode previous = g_autoContrastMode;
+            UpdateAutoContrastMode(value);
+            if (g_autoContrastMode != previous) {
                 Log(std::wstring(L"Auto contrast target changed to: ") +
-                    (target == Mode::White ? L"White" : L"Black") +
-                    L" (clock text color command dispatched).");
-                lastReportedTarget = target;
+                    (g_autoContrastMode == Mode::White ? L"White" : L"Black") +
+                    L" after stability confirmation.");
             }
         }
         ApplyCurrentModeIfNeeded();
