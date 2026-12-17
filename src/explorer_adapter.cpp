@@ -12,6 +12,7 @@
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
@@ -454,8 +455,7 @@ void AnimateForegroundColor(const TextBlock& text, const winrt::Windows::UI::Col
     Storyboard storyboard;
     storyboard.Children().Append(animation);
     Storyboard::SetTarget(animation, animatedBrush);
-    Storyboard::SetTargetProperty(animation,
-        winrt::Windows::UI::Xaml::PropertyPath(L"Color"));
+    Storyboard::SetTargetProperty(animation, L"Color");
     storyboard.Begin();
     g_activeForegroundAnimations.push_back({ winrt::make_weak(text), storyboard });
 }
