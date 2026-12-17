@@ -124,18 +124,39 @@ void InspectTaskbarUi() {
                 IUIAutomationElement* element = nullptr;
                 if (FAILED(elements->GetElement(i, &element)) || !element) continue;
                 BSTR name = nullptr;
+                BSTR className = nullptr;
+                BSTR automationId = nullptr;
+                BSTR frameworkId = nullptr;
                 CONTROLTYPEID type = 0;
+                BOOL isControl = FALSE;
+                BOOL isContent = FALSE;
+                int processId = 0;
                 RECT rect{};
                 element->get_CurrentName(&name);
+                element->get_CurrentClassName(&className);
+                element->get_CurrentAutomationId(&automationId);
+                element->get_CurrentFrameworkId(&frameworkId);
                 element->get_CurrentControlType(&type);
+                element->get_CurrentIsControlElement(&isControl);
+                element->get_CurrentIsContentElement(&isContent);
+                element->get_CurrentProcessId(&processId);
                 element->get_CurrentBoundingRectangle(&rect);
                 std::wstringstream line;
                 line << L"[" << i << L"] type=" << type
+                     << L" pid=" << processId
+                     << L" control=" << (isControl ? 1 : 0)
+                     << L" content=" << (isContent ? 1 : 0)
+                     << L" class=\"" << (className ? className : L"") << L"\""
+                     << L" id=\"" << (automationId ? automationId : L"") << L"\""
+                     << L" framework=\"" << (frameworkId ? frameworkId : L"") << L"\""
                      << L" name=\"" << (name ? name : L"") << L"\""
                      << L" rect=(" << rect.left << L"," << rect.top << L","
                      << rect.right << L"," << rect.bottom << L")";
                 Log(line.str());
                 if (name) SysFreeString(name);
+                if (className) SysFreeString(className);
+                if (automationId) SysFreeString(automationId);
+                if (frameworkId) SysFreeString(frameworkId);
                 element->Release();
             }
             Log(L"----- Taskbar UIA inspection end -----");
