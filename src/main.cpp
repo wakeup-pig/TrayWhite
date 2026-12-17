@@ -83,11 +83,13 @@ const wchar_t* ModeName() {
     default: return L"Auto";
     }
 }
+void ApplyCurrentModeToTaskbars();
+
 void SetMode(Mode m) {
     g_mode = m;
     Log(std::wstring(L"Mode set: ") + ModeName());
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, TRUE);
-    // The timer and initial startup path dispatch the selected mode to Explorer.
+    ApplyCurrentModeToTaskbars();
 }
 bool SetStartup(bool enabled) {
     HKEY key{};
@@ -750,11 +752,11 @@ void Paint(HWND hwnd) {
     GetClientRect(hwnd, &r);
     SetBkMode(dc, TRANSPARENT);
     const std::wstring message =
-        L"TrayWhite - cloud-build engineering prototype\r\n\r\n"
+        L"TrayWhite - experimental native clock text coloring\r\n\r\n"
         L"Mode: " + std::wstring(ModeName()) + L"\r\n"
         L"Startup registration: enabled by default\r\n\r\n"
-        L"IMPORTANT: Native system tray recoloring is NOT implemented yet.\r\n"
-        L"Use 'Inspect taskbar UI' in the tray menu to collect UI Automation diagnostics.\r\n\r\n"
+        L"Experimental: native time/date text recoloring is implemented; system glyphs are not yet supported.\r\n"
+        L"White / Black / Auto modes are applied to the native clock text.\r\n\r\n"
         L"Right-click the tray icon to open the menu.\r\n"
         L"Log folder: " + DataDir();
     DrawTextW(dc, message.c_str(), -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK);
@@ -767,7 +769,7 @@ void ShowMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"Black");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 6, L"Inspect taskbar UI (diagnostic)");
-    AppendMenuW(menu, MF_STRING, 7, L"Inspect native taskbar XAML (read-only)");
+    AppendMenuW(menu, MF_STRING, 7, L"Apply current mode to native clock text");
     AppendMenuW(menu, MF_STRING, 4, L"Open log folder");
     AppendMenuW(menu, MF_STRING, 5, L"Exit");
     POINT p{};
