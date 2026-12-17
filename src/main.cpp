@@ -122,23 +122,45 @@ double SampleTaskbarLuma() {
     constexpr int yParts[] = { 25, 50, 75 };
     double values[15]{};
     int count = 0;
+    std::wstringstream sampleReport;
+    sampleReport << L"Taskbar sample rect=(" << rect.left << L"," << rect.top
+                 << L"," << rect.right << L"," << rect.bottom << L") grid=";
     for (int yp : yParts) {
         for (int xp : xParts) {
             const int x = rect.left + (width * xp) / 100;
             const int y = rect.top + (height * yp) / 100;
-            const COLORREF c = GetPixel(dc, x, y);
-            if (c == CLR_INVALID) continue;
-            values[count++] =
-                0.2126 * Linear(GetRValue(c) / 255.0) +
-                0.7152 * Linear(GetGValue(c) / 255.0) +
-                0.0722 * Linear(GetBValue(c) / 255.0);
+            const COLORREF pixel = GetPixel(dc, x, y);
+            if (pixel == CLR_INVALID) {
+                sampleReport << L" [" << x << L"," << y << L"]=INVALID";
+                continue;
+            }
+            const double luminance =
+                0.2126 * Linear(GetRValue(pixel) / 255.0) +
+                0.7152 * Linear(GetGValue(pixel) / 255.0) +
+                0.0722 * Linear(GetBValue(pixel) / 255.0);
+            values[count++] = luminance;
+            sampleReport << L" [" << x << L"," << y << L"]=RGB("
+                         << static_cast<unsigned>(GetRValue(pixel)) << L","
+                         << static_cast<unsigned>(GetGValue(pixel)) << L","
+                         << static_cast<unsigned>(GetBValue(pixel)) << L")";
         }
     }
     ReleaseDC(nullptr, dc);
-    if (count < 5) return -1.0;
+    if (count < 5) {
+        Log(L"Taskbar sampling produced fewer than five valid desktop pixels.");
+        return -1.0;
+    }
 
     std::sort(values, values + count);
-    return values[count / 2];
+    const double median = values[count / 2];
+    sampleReport << L" valid=" << count << L"/15 median=" << median;
+    static std::wstring lastSampleReport;
+    const std::wstring report = sampleReport.str();
+    if (report != lastSampleReport) {
+        Log(report);
+        lastSampleReport = report;
+    }
+    return median;
 }
 
 Mode ChooseAutoContrastMode(double luminance) {
@@ -758,7 +780,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AddTrayIcon();
         SetTimer(hwnd, kTimer, 1500, nullptr);
         SetStartup(true);
-        Log(L"Started. Native tray recoloring is not implemented in this build.");
+        wchar_t executablePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
+        std::wstringstream startup;
+        startup << L"Started. PID=" << GetCurrentProcessId()
+                << L" executable=\"" << executablePath
+                << L"\". Native tray recoloring is not implemented in this build.";
+        Log(startup.str());
         return 0;
     case WM_TIMER: {
         const double value = SampleTaskbarLuma();
