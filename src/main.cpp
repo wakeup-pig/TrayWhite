@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <mmsystem.h>
 #include <ole2.h>
 #include <oleauto.h>
 #include <shellapi.h>
@@ -33,6 +34,7 @@ Mode g_autoContrastMode = Mode::White;
 bool g_autoInitialized = false;
 ULONGLONG g_lastApplyTick = 0;
 Mode g_lastAppliedMode = Mode::Auto;
+bool g_timerResolutionActive = false;
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
 
@@ -847,7 +849,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite - experimental clock text coloring", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
-        SetTimer(hwnd, kTimer, 25, nullptr);
+        g_timerResolutionActive = (timeBeginPeriod(1) == TIMERR_NOERROR);
+        SetTimer(hwnd, kTimer, 10, nullptr);
         SetStartup(true);
         wchar_t executablePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
@@ -890,6 +893,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ProbeAllTaskbarXaml(0);
         ReleaseExplorerHooks();
         KillTimer(hwnd, kTimer);
+        if (g_timerResolutionActive) {
+            timeEndPeriod(1);
+            g_timerResolutionActive = false;
+        }
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         return 0;
