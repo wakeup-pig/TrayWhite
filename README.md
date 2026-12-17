@@ -11,6 +11,7 @@
 - Can inspect the native taskbar window through Microsoft UI Automation.
 - Logs UI Automation control type, process ID, control/content flags, class name, automation ID, framework ID, accessible name, and bounding rectangle for up to 500 descendants.
 - Opens the diagnostic log after the inspection.
+- Re-registers its own notification-area icon after Explorer broadcasts `TaskbarCreated` following a shell restart.
 
 The UI Automation inspection starts from the actual `Shell_TrayWnd` HWND using `IUIAutomation::ElementFromHandle`, rather than searching the desktop automation tree for a matching AutomationId.
 
@@ -39,7 +40,7 @@ The diagnostic is read-only. It does not inject code into Explorer, modify XAML 
 - Native XAML foreground/color modification for clock, date, network, volume, and battery.
 - Automatic light/dark taskbar background classification suitable for production.
 - Correct behavior across fullscreen applications, multiple monitors, and dynamic wallpaper/transparency changes.
-- Explorer restart detection and reinitialization.
+- Explorer restart detection and reinitialization of the app's own notification-area icon (implemented; native recoloring reinitialization is not implemented).
 - Reliable restoration of native XAML values on exit.
 - Compatibility validation on Windows 11 26H2 build 26300.10251 with TranslucentTB.
 
