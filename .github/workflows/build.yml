@@ -17,6 +17,11 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64
 
+      - name: Check target Taskbar PDB availability (research only)
+        shell: pwsh
+        continue-on-error: true
+        run: ./tools/check_taskbar_symbols.ps1
+
       - name: Build
         run: cmake --build build --config Release
 
