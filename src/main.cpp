@@ -797,7 +797,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AddTrayIcon();
         Log(L"Explorer taskbar recreated; notification icon registered again.");
         // Explorer may have restarted and discarded all thread hooks and DLL state.
-        g_explorerHooks.clear();
+        ReleaseExplorerHooks();
         ApplyCurrentModeToTaskbars();
         return 0;
     }
