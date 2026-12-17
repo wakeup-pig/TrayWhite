@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <UIAutomation.h>
 #include <tlhelp32.h>
+#include <cwctype>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -104,7 +105,33 @@ BOOL CALLBACK LogTaskbarChildWindow(HWND hwnd, LPARAM parameter) {
     return TRUE;
 }
 
-void LogTaskbarRelatedModules(DWORD processId) {\n    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, processId);\n    if (snapshot == INVALID_HANDLE_VALUE) {\n        Log(L"Module snapshot unavailable for taskbar process.");\n        return;\n    }\n    MODULEENTRY32W entry{};\n    entry.dwSize = sizeof(entry);\n    if (Module32FirstW(snapshot, &entry)) {\n        do {\n            std::wstring name = entry.szModule;\n            std::wstring lower = name;\n            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));\n            if (lower.find(L"taskbar") != std::wstring::npos ||\n                lower.find(L"tray") != std::wstring::npos ||\n                lower.find(L"twinui") != std::wstring::npos) {\n                std::wstringstream line;\n                line << L"Taskbar-related module pid=" << processId\n                     << L" name=\"" << entry.szModule\n                     << L"\" path=\"" << entry.szExePath << L"\"";\n                Log(line.str());\n            }\n        } while (Module32NextW(snapshot, &entry));\n    }\n    CloseHandle(snapshot);\n}\nstruct MonitorLogContext { int count = 0; };
+void LogTaskbarRelatedModules(DWORD processId) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, processId);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        Log(L"Module snapshot unavailable for taskbar process.");
+        return;
+    }
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Module32FirstW(snapshot, &entry)) {
+        do {
+            std::wstring name = entry.szModule;
+            std::wstring lower = name;
+            for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+            if (lower.find(L"taskbar") != std::wstring::npos ||
+                lower.find(L"tray") != std::wstring::npos ||
+                lower.find(L"twinui") != std::wstring::npos) {
+                std::wstringstream line;
+                line << L"Taskbar-related module pid=" << processId
+                     << L" name=\"" << entry.szModule
+                     << L"\" path=\"" << entry.szExePath << L"\"";
+                Log(line.str());
+            }
+        } while (Module32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+}
+struct MonitorLogContext { int count = 0; };
 
 BOOL CALLBACK LogTaskbarWindows(HWND hwnd, LPARAM parameter) {
     auto* context = reinterpret_cast<MonitorLogContext*>(parameter);
