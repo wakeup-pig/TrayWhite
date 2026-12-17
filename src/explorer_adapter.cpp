@@ -90,9 +90,13 @@ bool RvaInSection(HMODULE module, DWORD rva, bool requireExecutable) {
     if (!IsReadable(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE ||
         nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        dos->e_lfanew >= nt->OptionalHeader.SizeOfImage ||
         rva >= nt->OptionalHeader.SizeOfImage) return false;
 
     const auto* sections = IMAGE_FIRST_SECTION(nt);
+    const size_t sectionBytes = static_cast<size_t>(nt->FileHeader.NumberOfSections) *
+                                sizeof(IMAGE_SECTION_HEADER);
+    if (!IsReadable(sections, sectionBytes)) return false;
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const DWORD begin = sections[i].VirtualAddress;
         const DWORD span = (std::max)(sections[i].Misc.VirtualSize, sections[i].SizeOfRawData);
@@ -137,8 +141,17 @@ bool TaskbarPdbMatches(HMODULE module) {
         Log(L"Read-only probe refused: taskbar.dll has no valid debug directory.");
         return false;
     }
+    if (debugDirectory.Size >
+            nt->OptionalHeader.SizeOfImage - debugDirectory.VirtualAddress) {
+        Log(L"Read-only probe refused: taskbar.dll debug directory exceeds the mapped image.");
+        return false;
+    }
     const auto* entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(
         base + debugDirectory.VirtualAddress);
+    if (!IsReadable(entries, debugDirectory.Size)) {
+        Log(L"Read-only probe refused: taskbar.dll debug directory is not readable.");
+        return false;
+    }
     const size_t count = debugDirectory.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
     for (size_t i = 0; i < count; ++i) {
         if (entries[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW ||
@@ -167,6 +180,15 @@ bool TaskbarPdbMatches(HMODULE module) {
 
     Log(L"Read-only probe refused: no RSDS CodeView record in taskbar.dll.");
     return false;
+}
+
+extern "C" __declspec(noinline) HRESULT __cdecl QueryInterfaceWithSeh(
+    IUnknown* instance, REFIID iid, void** result) {
+    __try {
+        return instance->QueryInterface(iid, result);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return E_POINTER;
+    }
 }
 
 bool SafeReadPointer(const void* address, void** value) {
@@ -336,19 +358,23 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
         return;
     }
 
+    size_t elementOffset = 0;
+    if (!SafeReadFrameElementOffset(traywhite::symbols::kTaskbarHostFrameHeight, &elementOffset)) {
+        Log(L"Probe refused before calling the private taskbar accessor.");
+        return;
+    }
+
     void* taskBandInterface = FindTaskBandInterface(taskbarWindow, secondary, vtableRva);
     if (!taskBandInterface) return;
 
     void* sharedPair[2]{};
-    if (!SafeGetTaskbarHost(taskBandInterface, getterRva, sharedPair) ||
-        !sharedPair[0] || !sharedPair[1]) {
-        Log(L"GetTaskbarHost did not return a valid shared_ptr pair.");
+    if (!SafeGetTaskbarHost(taskBandInterface, getterRva, sharedPair)) {
+        Log(L"GetTaskbarHost call did not complete.");
         return;
     }
-
-    size_t elementOffset = 0;
-    if (!SafeReadFrameElementOffset(traywhite::symbols::kTaskbarHostFrameHeight, &elementOffset)) {
-        SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+    if (!sharedPair[0] || !sharedPair[1]) {
+        if (sharedPair[1]) SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
+        Log(L"GetTaskbarHost returned an empty or invalid shared_ptr pair.");
         return;
     }
 
@@ -363,8 +389,10 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
 
     try {
         FrameworkElement taskbarElement{ nullptr };
-        const HRESULT query = elementUnknown->QueryInterface(
-            winrt::guid_of<winrt::Windows::UI::Xaml::IFrameworkElement>(), winrt::put_abi(taskbarElement));
+        const HRESULT query = QueryInterfaceWithSeh(
+            elementUnknown,
+            winrt::guid_of<winrt::Windows::UI::Xaml::IFrameworkElement>(),
+            winrt::put_abi(taskbarElement));
         if (FAILED(query) || !taskbarElement) {
             std::wstringstream line;
             line << L"Taskbar element QueryInterface failed: 0x" << std::hex
