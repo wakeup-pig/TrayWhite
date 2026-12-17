@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
@@ -189,7 +190,7 @@ void LogTaskbarModuleIdentity(const std::wstring& path) {
         VS_FIXEDFILEINFO* fixed = nullptr;
         UINT fixedBytes = 0;
         if (GetFileVersionInfoW(path.c_str(), 0, versionBytes, versionData.data()) &&
-            VerQueryValueW(versionData.data(), L"\\\\", reinterpret_cast<void**>(&fixed), &fixedBytes) &&
+            VerQueryValueW(versionData.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixedBytes) &&
             fixed && fixedBytes >= sizeof(VS_FIXEDFILEINFO)) {
             wchar_t versionLine[160]{};
             swprintf_s(versionLine, L"taskbar.dll file version: %u.%u.%u.%u",
