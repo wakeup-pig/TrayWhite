@@ -32,6 +32,7 @@ jobs:
             ${{ runner.temp }}/taskbar-types.txt
             ${{ runner.temp }}/taskbar-publics.txt
             ${{ runner.temp }}/taskbar-pretty.txt
+            ${{ runner.temp }}/taskbar-pretty-globals.txt
           if-no-files-found: ignore
 
       - name: Build
