@@ -55,6 +55,6 @@ Do not claim native recoloring is complete until the implementation has been exe
 
 ## Native XAML inspection prototype
 
-- Adds an explicit `Inspect native taskbar XAML (read-only)` command. When selected, it temporarily installs a thread-specific `WH_CALLWNDPROC` hook into the verified Explorer taskbar thread, loads the matching-symbol adapter, requests a one-shot XAML tree inspection, then removes the hook. The adapter refuses to probe when the embedded PDB GUID/Age or expected taskbar symbols do not match.
+- Adds an explicit `Inspect native taskbar XAML (read-only)` command. It also records the current `Foreground` brush for native XAML `TextBlock` and `Control` elements (including text and date/time nodes), so the next development step can be based on observed runtime brush types and RGBA values rather than assumptions. When selected, it temporarily installs a thread-specific `WH_CALLWNDPROC` hook into the verified Explorer taskbar thread, loads the matching-symbol adapter, requests a one-shot XAML tree inspection, then removes the hook. The adapter refuses to probe when the embedded PDB GUID/Age or expected taskbar symbols do not match.
 
 This is a diagnostic-only operation. It does not change any native taskbar foreground, background, icon, or theme properties. It is not the production recoloring feature.
