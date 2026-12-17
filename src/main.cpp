@@ -829,7 +829,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite - experimental clock text coloring", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
-        SetTimer(hwnd, kTimer, 1500, nullptr);
+        SetTimer(hwnd, kTimer, 100, nullptr);
         SetStartup(true);
         wchar_t executablePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
