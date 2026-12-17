@@ -179,11 +179,15 @@ bool SafeReadPointer(const void* address, void** value) {
     }
 }
 
-void* FindTaskBandInterface(HWND taskbarWindow, std::uintptr_t vtableRva) {
-    HWND taskSwitchWindow = reinterpret_cast<HWND>(
-        GetPropW(taskbarWindow, L"TaskbandHWND"));
+void* FindTaskBandInterface(HWND taskbarWindow, bool secondary,
+                              std::uintptr_t vtableRva) {
+    HWND taskSwitchWindow = secondary
+        ? FindWindowExW(taskbarWindow, nullptr, L"WorkerW", nullptr)
+        : reinterpret_cast<HWND>(GetPropW(taskbarWindow, L"TaskbandHWND"));
     if (!taskSwitchWindow) {
-        Log(L"TaskbandHWND property was not found.");
+        Log(secondary
+            ? L"Secondary taskbar WorkerW child was not found."
+            : L"TaskbandHWND property was not found.");
         return nullptr;
     }
 
@@ -332,7 +336,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
         return;
     }
 
-    void* taskBandInterface = FindTaskBandInterface(taskbarWindow, vtableRva);
+    void* taskBandInterface = FindTaskBandInterface(taskbarWindow, secondary, vtableRva);
     if (!taskBandInterface) return;
 
     void* sharedPair[2]{};
@@ -409,12 +413,15 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     int code, WPARAM wParam, LPARAM lParam) {
     if (code >= 0 && lParam) {
         const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
-        const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
+        static const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
         if (probeMessage && call->message == probeMessage) {
             DWORD processId = 0;
             GetWindowThreadProcessId(call->hwnd, &processId);
             if (processId == GetCurrentProcessId()) {
-                ProbeTaskbar(call->hwnd, false);
+                wchar_t className[128]{};
+                GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
+                const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+                ProbeTaskbar(call->hwnd, secondary);
             }
         }
     }
