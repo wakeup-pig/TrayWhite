@@ -9,7 +9,8 @@
 - Registers the executable in the current user's Run key when it starts.
 - Samples one pixel near the bottom-right of the primary monitor and records luminance diagnostics.
 - Can inspect the native taskbar window through Microsoft UI Automation.
-- Logs UI Automation control type, process ID, control/content flags, class name, automation ID, framework ID, accessible name, and bounding rectangle for up to 500 descendants.
+- Logs Windows version/build, primary and secondary taskbar window classes, HWNDs, PIDs, window bounds, monitor bounds, and child HWND information.
+- Logs UI Automation control type, process ID, control/content flags, class name, automation ID, framework ID, accessible name, and bounding rectangle for up to 500 primary-taskbar descendants.
 - Opens the diagnostic log after the inspection.
 - Re-registers its own notification-area icon after Explorer broadcasts `TaskbarCreated` following a shell restart.
 
