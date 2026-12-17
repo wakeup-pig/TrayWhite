@@ -5,6 +5,24 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$headerPath = Join-Path (Split-Path $PSScriptRoot -Parent) "src/taskbar_symbols.generated.h"
+$fallbackHeader = @'
+#pragma once
+#include <cstdint>
+namespace traywhite::symbols {
+inline constexpr bool kAvailable = false;
+inline constexpr wchar_t kPdbGuid[] = L"";
+inline constexpr std::uint32_t kPdbAge = 0;
+inline constexpr std::uintptr_t kCTaskBandVtable = 0;
+inline constexpr std::uintptr_t kCSecondaryTaskBandVtable = 0;
+inline constexpr std::uintptr_t kCTaskBandGetTaskbarHost = 0;
+inline constexpr std::uintptr_t kCSecondaryTaskBandGetTaskbarHost = 0;
+inline constexpr std::uintptr_t kTaskbarHostFrameHeight = 0;
+inline constexpr std::uintptr_t kRefCountBaseDecref = 0;
+}
+'@
+Set-Content -Path $headerPath -Value $fallbackHeader -Encoding utf8
+
 $symbolIndex = (($Guid -replace "[^0-9A-Fa-f]", "").ToUpperInvariant()) + $Age.ToString("X")
 $uri = "https://msdl.microsoft.com/download/symbols/$PdbName/$symbolIndex/$PdbName"
 $outFile = Join-Path $env:RUNNER_TEMP $PdbName
@@ -104,6 +122,88 @@ try {
         foreach ($line in $prettyModuleMatches) { Write-Host "  MODULE_SYMBOL $($line.Line)" }
         Write-Host "PDB_EXTERNAL_TASKBAR_METHODS_FOUND=$($externalMatches.Count -gt 0)"
         foreach ($line in $externalMatches) { Write-Host "  EXTERNAL $($line.Line)" }
+
+        # Convert the exact PDB public symbol RVAs into a build-specific header.
+        # The application must still compare the loaded taskbar.dll CodeView GUID/Age
+        # before using these values. Missing symbols leave the fail-closed header.
+        $publicSymbols = @{}
+        foreach ($match in (Select-String -Path $externalsFile -Pattern '^\\s*public\\s+\\[(0x[0-9A-Fa-f]+)\\]\\s+(.+)
+        $targetMethods = @(
+            "CTaskBand::CTaskBand",
+            "CSecondaryTaskBand::InitModelAndHost",
+            "TaskbarHost::TryLoadTaskbarFrameFromXamlExtension",
+            "TaskbarHost::SetTheme",
+            "XamlRoot"
+        )
+        foreach ($term in $targetMethods) {
+            $globalHits = @(Select-String -Path $globalDumpFile -Pattern ([regex]::Escape($term)) |
+                Select-Object -First 6)
+            $publicHits = @(Select-String -Path $publicDumpFile -Pattern ([regex]::Escape($term)) |
+                Select-Object -First 6)
+            Write-Host "PDB_METHOD[$term] global=$($globalHits.Count -gt 0) public=$($publicHits.Count -gt 0)"
+            foreach ($line in $globalHits) { Write-Host "  GLOBAL $($line.Line)" }
+            foreach ($line in $publicHits) { Write-Host "  PUBLIC $($line.Line)" }
+        }
+    } else {
+        Write-Host "PDB_SYMBOL_INSPECTION=SKIPPED (llvm-pdbutil unavailable)."
+    }
+} catch {
+    $status = $null
+    if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+        $status = [int]$_.Exception.Response.StatusCode
+    }
+    Write-Host "TASKBAR_PDB_AVAILABLE=false"
+    if ($status) {
+        Write-Host "HTTP status: $status"
+    }
+    Write-Host "Symbol lookup result: $($_.Exception.Message)"
+    Write-Host "The build remains successful; the runtime adapter must fail closed if matching symbols cannot be resolved."
+}
+)) {
+            $rva = [Convert]::ToUInt32($match.Matches[0].Groups[1].Value.Substring(2), 16)
+            $name = $match.Matches[0].Groups[2].Value.Trim()
+            $publicSymbols[$name] = $rva
+        }
+
+        $requiredSymbols = [ordered]@{
+            kCTaskBandVtable = '??_7CTaskBand@@6BITaskListWndSite@@@'
+            kCSecondaryTaskBandVtable = '??_7CSecondaryTaskBand@@6BITaskListWndSite@@@'
+            kCTaskBandGetTaskbarHost = '?GetTaskbarHost@CTaskBand@@UEBA?AV?$shared_ptr@VTaskbarHost@@@std@@XZ'
+            kCSecondaryTaskBandGetTaskbarHost = '?GetTaskbarHost@CSecondaryTaskBand@@UEBA?AV?$shared_ptr@VTaskbarHost@@@std@@XZ'
+            kTaskbarHostFrameHeight = '?FrameHeight@TaskbarHost@@QEBAHXZ'
+            kRefCountBaseDecref = '?_Decref@_Ref_count_base@std@@QEAAXXZ'
+        }
+        $resolved = @{}
+        foreach ($entry in $requiredSymbols.GetEnumerator()) {
+            if ($publicSymbols.ContainsKey($entry.Value)) {
+                $resolved[$entry.Key] = $publicSymbols[$entry.Value]
+                Write-Host ("PDB_RVA[{0}]=0x{1:X8}" -f $entry.Key, $publicSymbols[$entry.Value])
+            } else {
+                Write-Host "PDB_RVA[$($entry.Key)]=MISSING"
+            }
+        }
+
+        if ($resolved.Count -eq $requiredSymbols.Count) {
+            $header = @"
+#pragma once
+#include <cstdint>
+namespace traywhite::symbols {
+inline constexpr bool kAvailable = true;
+inline constexpr wchar_t kPdbGuid[] = L"$Guid";
+inline constexpr std::uint32_t kPdbAge = $Age;
+inline constexpr std::uintptr_t kCTaskBandVtable = 0x$('{0:X8}' -f $resolved.kCTaskBandVtable);
+inline constexpr std::uintptr_t kCSecondaryTaskBandVtable = 0x$('{0:X8}' -f $resolved.kCSecondaryTaskBandVtable);
+inline constexpr std::uintptr_t kCTaskBandGetTaskbarHost = 0x$('{0:X8}' -f $resolved.kCTaskBandGetTaskbarHost);
+inline constexpr std::uintptr_t kCSecondaryTaskBandGetTaskbarHost = 0x$('{0:X8}' -f $resolved.kCSecondaryTaskBandGetTaskbarHost);
+inline constexpr std::uintptr_t kTaskbarHostFrameHeight = 0x$('{0:X8}' -f $resolved.kTaskbarHostFrameHeight);
+inline constexpr std::uintptr_t kRefCountBaseDecref = 0x$('{0:X8}' -f $resolved.kRefCountBaseDecref);
+}
+"@
+            Set-Content -Path $headerPath -Value $header -Encoding utf8
+            Write-Host "TASKBAR_SYMBOL_HEADER_GENERATED=true"
+        } else {
+            Write-Host "TASKBAR_SYMBOL_HEADER_GENERATED=false (fail-closed fallback retained)"
+        }
 
         $targetMethods = @(
             "CTaskBand::CTaskBand",
