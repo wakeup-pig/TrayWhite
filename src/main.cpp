@@ -7,6 +7,9 @@
 #include <cwctype>
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <winver.h>
 #include <cstdlib>
 #include <string>
 #include <filesystem>
@@ -164,6 +167,127 @@ BOOL CALLBACK LogTaskbarChildWindow(HWND hwnd, LPARAM parameter) {
     return TRUE;
 }
 
+bool RvaToFileOffset(DWORD rva, const IMAGE_SECTION_HEADER* sections,
+                      WORD sectionCount, DWORD& fileOffset) {
+    for (WORD i = 0; i < sectionCount; ++i) {
+        const DWORD span = sections[i].SizeOfRawData;
+        if (rva >= sections[i].VirtualAddress &&
+            rva - sections[i].VirtualAddress < span) {
+            fileOffset = sections[i].PointerToRawData +
+                         (rva - sections[i].VirtualAddress);
+            return true;
+        }
+    }
+    return false;
+}
+
+void LogTaskbarModuleIdentity(const std::wstring& path) {
+    DWORD ignored = 0;
+    const DWORD versionBytes = GetFileVersionInfoSizeW(path.c_str(), &ignored);
+    if (versionBytes) {
+        std::vector<BYTE> versionData(versionBytes);
+        VS_FIXEDFILEINFO* fixed = nullptr;
+        UINT fixedBytes = 0;
+        if (GetFileVersionInfoW(path.c_str(), 0, versionBytes, versionData.data()) &&
+            VerQueryValueW(versionData.data(), L"\\\\", reinterpret_cast<void**>(&fixed), &fixedBytes) &&
+            fixed && fixedBytes >= sizeof(VS_FIXEDFILEINFO)) {
+            wchar_t versionLine[160]{};
+            swprintf_s(versionLine, L"taskbar.dll file version: %u.%u.%u.%u",
+                HIWORD(fixed->dwFileVersionMS), LOWORD(fixed->dwFileVersionMS),
+                HIWORD(fixed->dwFileVersionLS), LOWORD(fixed->dwFileVersionLS));
+            Log(versionLine);
+        }
+    }
+
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+        FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        Log(L"taskbar.dll PE identity: could not open module file.");
+        return;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < sizeof(IMAGE_DOS_HEADER) ||
+        size.QuadPart > 512LL * 1024 * 1024) {
+        CloseHandle(file);
+        Log(L"taskbar.dll PE identity: invalid or unsupported file size.");
+        return;
+    }
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    const BYTE* base = mapping ? static_cast<const BYTE*>(
+        MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)) : nullptr;
+    if (!base) {
+        if (mapping) CloseHandle(mapping);
+        CloseHandle(file);
+        Log(L"taskbar.dll PE identity: could not map module file.");
+        return;
+    }
+
+    const size_t fileSize = static_cast<size_t>(size.QuadPart);
+    bool found = false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 &&
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= fileSize) {
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (nt->Signature == IMAGE_NT_SIGNATURE &&
+            nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+            nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            const auto* sections = IMAGE_FIRST_SECTION(nt);
+            const size_t sectionBytes = static_cast<size_t>(nt->FileHeader.NumberOfSections) *
+                                        sizeof(IMAGE_SECTION_HEADER);
+            const size_t sectionOffset = reinterpret_cast<const BYTE*>(sections) - base;
+            if (sectionOffset <= fileSize && sectionBytes <= fileSize - sectionOffset &&
+                nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG) {
+                const auto& debugDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+                DWORD debugOffset = 0;
+                if (debugDir.Size >= sizeof(IMAGE_DEBUG_DIRECTORY) &&
+                    RvaToFileOffset(debugDir.VirtualAddress, sections,
+                                    nt->FileHeader.NumberOfSections, debugOffset) &&
+                    debugOffset <= fileSize && debugDir.Size <= fileSize - debugOffset) {
+                    const auto* entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(base + debugOffset);
+                    const size_t entryCount = debugDir.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
+                    for (size_t i = 0; i < entryCount; ++i) {
+                        if (entries[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW ||
+                            entries[i].SizeOfData < 24) continue;
+                        const DWORD cvOffset = entries[i].PointerToRawData;
+                        if (cvOffset > fileSize || entries[i].SizeOfData > fileSize - cvOffset) continue;
+                        const BYTE* cv = base + cvOffset;
+                        DWORD signature = 0;
+                        std::memcpy(&signature, cv, sizeof(signature));
+                        if (signature != 0x53445352) continue; // "RSDS"
+                        GUID pdbGuid{};
+                        std::memcpy(&pdbGuid, cv + 4, sizeof(pdbGuid));
+                        DWORD age = 0;
+                        std::memcpy(&age, cv + 20, sizeof(age));
+                        wchar_t guidText[64]{};
+                        StringFromGUID2(pdbGuid, guidText, ARRAYSIZE(guidText));
+                        const char* pdbName = reinterpret_cast<const char*>(cv + 24);
+                        const size_t maxName = entries[i].SizeOfData - 24;
+                        std::wstring wideName;
+                        const int chars = MultiByteToWideChar(CP_ACP, 0, pdbName,
+                            static_cast<int>(strnlen_s(pdbName, maxName)), nullptr, 0);
+                        if (chars > 0) {
+                            wideName.resize(chars);
+                            MultiByteToWideChar(CP_ACP, 0, pdbName,
+                                static_cast<int>(strnlen_s(pdbName, maxName)),
+                                wideName.data(), chars);
+                        }
+                        std::wstringstream line;
+                        line << L"taskbar.dll PDB identity: file=\"" << wideName
+                             << L"\" guid=" << guidText << L" age=" << age;
+                        Log(line.str());
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!found) Log(L"taskbar.dll PE identity: CodeView RSDS record not found.");
+    UnmapViewOfFile(base);
+    CloseHandle(mapping);
+    CloseHandle(file);
+}
+
 void LogTaskbarRelatedModules(DWORD processId) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, processId);
     if (snapshot == INVALID_HANDLE_VALUE) {
@@ -185,6 +309,9 @@ void LogTaskbarRelatedModules(DWORD processId) {
                      << L" name=\"" << entry.szModule
                      << L"\" path=\"" << entry.szExePath << L"\"";
                 Log(line.str());
+                if (lower == L"taskbar.dll") {
+                    LogTaskbarModuleIdentity(entry.szExePath);
+                }
             }
         } while (Module32NextW(snapshot, &entry));
     }
