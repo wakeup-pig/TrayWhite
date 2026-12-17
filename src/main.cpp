@@ -31,6 +31,8 @@ NOTIFYICONDATAW g_nid{};
 double g_lastLoggedLuma = -1.0;
 Mode g_autoContrastMode = Mode::White;
 bool g_autoInitialized = false;
+struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
+std::vector<ExplorerHookState> g_explorerHooks;
 
 std::wstring DataDir() {
     wchar_t* p = nullptr;
@@ -85,6 +87,7 @@ void SetMode(Mode m) {
     g_mode = m;
     Log(std::wstring(L"Mode set: ") + ModeName());
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, TRUE);
+    // The timer and initial startup path dispatch the selected mode to Explorer.
 }
 bool SetStartup(bool enabled) {
     HKEY key{};
@@ -604,7 +607,7 @@ void InspectTaskbarUi() {
     if (uninitialize) CoUninitialize();
     Log(L"UIA inspection finished. Review traywhite.log.");
 }
-bool ProbeExplorerXaml(HWND taskbar) {
+bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
     if (!taskbar || !IsWindow(taskbar)) {
         Log(L"XAML probe skipped: taskbar window is unavailable.");
         return false;
@@ -672,21 +675,32 @@ bool ProbeExplorerXaml(HWND taskbar) {
         FreeLibrary(adapter);
         return false;
     }
-    HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, adapter, threadId);
-    if (!hook) {
-        const DWORD error = GetLastError();
-        std::wstringstream line;
-        line << L"XAML probe skipped: Explorer thread hook installation failed, error=" << error << L".";
-        Log(line.str());
-        FreeLibrary(adapter);
-        return false;
+    bool hookReady = false;
+    for (const auto& state : g_explorerHooks) {
+        if (state.threadId == threadId && state.hook && state.module) {
+            hookReady = true;
+            break;
+        }
     }
-    const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ReadOnlyProbe.v1");
+    if (!hookReady) {
+        HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, adapter, threadId);
+        if (!hook) {
+            const DWORD error = GetLastError();
+            std::wstringstream line;
+            line << L"XAML command skipped: Explorer thread hook installation failed, error=" << error << L".";
+            Log(line.str());
+            FreeLibrary(adapter);
+            return false;
+        }
+        g_explorerHooks.push_back({ threadId, hook, adapter });
+    } else {
+        FreeLibrary(adapter);
+    }
+    const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ColorCommand.v2");
     DWORD_PTR messageResult = 0;
     const BOOL sent = probeMessage && SendMessageTimeoutW(
-        taskbar, probeMessage, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &messageResult);
-    UnhookWindowsHookEx(hook);
-    FreeLibrary(adapter);
+        taskbar, probeMessage, static_cast<WPARAM>(colorMode), 0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &messageResult);
     if (!sent) {
         const DWORD error = GetLastError();
         std::wstringstream line;
@@ -694,17 +708,34 @@ bool ProbeExplorerXaml(HWND taskbar) {
         Log(line.str());
         return false;
     }
-    Log(L"Read-only Explorer XAML probe message completed. Check adapter entries in traywhite.log.");
+    Log(L"Explorer clock color command completed; inspect adapter entries in traywhite.log.");
     return true;
 }
 
-void ProbeAllTaskbarXaml() {
+void ProbeAllTaskbarXaml(int colorMode) {
     HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (primary) ProbeExplorerXaml(primary);
+    if (primary) ProbeExplorerXaml(primary, colorMode);
     HWND after = nullptr;
     while ((after = FindWindowExW(nullptr, after, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-        ProbeExplorerXaml(after);
+        ProbeExplorerXaml(after, colorMode);
     }
+}
+
+int EffectiveColorMode() {
+    const Mode selected = g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
+    return selected == Mode::White ? 1 : 2;
+}
+
+void ApplyCurrentModeToTaskbars() {
+    ProbeAllTaskbarXaml(EffectiveColorMode());
+}
+
+void ReleaseExplorerHooks() {
+    for (auto& state : g_explorerHooks) {
+        if (state.hook) UnhookWindowsHookEx(state.hook);
+        if (state.module) FreeLibrary(state.module);
+    }
+    g_explorerHooks.clear();
 }
 
 void AddTrayIcon() {
@@ -755,7 +786,7 @@ void ShowMenu(HWND hwnd) {
     }
     if (cmd == 7) {
         Log(L"Starting one-shot, read-only Explorer XAML inspection.");
-        ProbeAllTaskbarXaml();
+        ProbeAllTaskbarXaml(EffectiveColorMode());
         ShellExecuteW(nullptr, L"open", (DataDir() + L"\\traywhite.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
@@ -808,6 +839,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 lastReportedTarget = target;
             }
         }
+        ApplyCurrentModeToTaskbars();
         return 0;
     }
     case WM_TRAY:
@@ -818,6 +850,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Paint(hwnd);
         return 0;
     case WM_DESTROY:
+        ProbeAllTaskbarXaml(0);
+        ReleaseExplorerHooks();
         KillTimer(hwnd, kTimer);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
