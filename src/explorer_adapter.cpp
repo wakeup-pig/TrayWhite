@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <winver.h>
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <sstream>
@@ -68,7 +69,9 @@ bool IsReadable(const void* address, size_t bytes) {
     if (!readable) return false;
     const auto start = reinterpret_cast<std::uintptr_t>(address);
     const auto region = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-    return start >= region && bytes <= info.RegionSize - (start - region);
+    if (start < region) return false;
+    const auto delta = start - region;
+    return delta <= info.RegionSize && bytes <= info.RegionSize - delta;
 }
 
 bool RvaInSection(HMODULE module, DWORD rva, bool requireExecutable) {
@@ -87,7 +90,7 @@ bool RvaInSection(HMODULE module, DWORD rva, bool requireExecutable) {
     const auto* sections = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const DWORD begin = sections[i].VirtualAddress;
-        const DWORD span = max(sections[i].Misc.VirtualSize, sections[i].SizeOfRawData);
+        const DWORD span = (std::max)(sections[i].Misc.VirtualSize, sections[i].SizeOfRawData);
         if (rva >= begin && rva - begin < span) {
             const bool executable = (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
             return executable == requireExecutable;
@@ -340,7 +343,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
     try {
         FrameworkElement taskbarElement{ nullptr };
         const HRESULT query = elementUnknown->QueryInterface(
-            winrt::guid_of<FrameworkElement>(), winrt::put_abi(taskbarElement));
+            winrt::guid_of<winrt::Windows::UI::Xaml::IFrameworkElement>(), winrt::put_abi(taskbarElement));
         if (FAILED(query) || !taskbarElement) {
             std::wstringstream line;
             line << L"Taskbar element QueryInterface failed: 0x" << std::hex
