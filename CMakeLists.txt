@@ -10,3 +10,11 @@ target_link_libraries(TrayWhite PRIVATE advapi32 shell32 user32 gdi32 ole32 olea
 if(MSVC)
   target_compile_options(TrayWhite PRIVATE /W4 /permissive- /EHsc)
 endif()
+
+add_library(TrayWhiteExplorerAdapter SHARED src/explorer_adapter.cpp)
+target_compile_features(TrayWhiteExplorerAdapter PRIVATE cxx_std_17)
+target_compile_definitions(TrayWhiteExplorerAdapter PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(TrayWhiteExplorerAdapter PRIVATE ole32 oleaut32 runtimeobject windowsapp)
+if(MSVC)
+  target_compile_options(TrayWhiteExplorerAdapter PRIVATE /W4 /permissive- /EHsc)
+endif()
