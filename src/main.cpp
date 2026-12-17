@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <rpc.h>
+#include <rpcndr.h>
 #include <shellapi.h>
 #include <UIAutomation.h>
 #include <cmath>
