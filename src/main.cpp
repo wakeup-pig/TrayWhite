@@ -6,6 +6,7 @@
 #include <tlhelp32.h>
 #include <cwctype>
 #include <cmath>
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <filesystem>
@@ -22,6 +23,8 @@ HWND g_hwnd = nullptr;
 UINT g_taskbarCreatedMessage = 0;
 NOTIFYICONDATAW g_nid{};
 double g_lastLoggedLuma = -1.0;
+Mode g_autoContrastMode = Mode::White;
+bool g_autoInitialized = false;
 
 std::wstring DataDir() {
     wchar_t* p = nullptr;
@@ -84,17 +87,56 @@ double Linear(double x) {
     return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
 }
 double SampleTaskbarLuma() {
-    HMONITOR mon = MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
-    if (!GetMonitorInfoW(mon, &mi)) return -1.0;
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!taskbar || !IsWindowVisible(taskbar)) return -1.0;
+
+    RECT rect{};
+    if (!GetWindowRect(taskbar, &rect)) return -1.0;
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    if (width < 24 || height < 8) return -1.0;
+
     HDC dc = GetDC(nullptr);
     if (!dc) return -1.0;
-    COLORREF c = GetPixel(dc, mi.rcMonitor.right - 18, mi.rcMonitor.bottom - 8);
+
+    // Sample a sparse grid over the actual taskbar surface. A median is used
+    // so a few app/system icons do not dominate the background estimate.
+    constexpr int xParts[] = { 10, 30, 50, 70, 90 };
+    constexpr int yParts[] = { 25, 50, 75 };
+    double values[15]{};
+    int count = 0;
+    for (int yp : yParts) {
+        for (int xp : xParts) {
+            const int x = rect.left + (width * xp) / 100;
+            const int y = rect.top + (height * yp) / 100;
+            const COLORREF c = GetPixel(dc, x, y);
+            if (c == CLR_INVALID) continue;
+            values[count++] =
+                0.2126 * Linear(GetRValue(c) / 255.0) +
+                0.7152 * Linear(GetGValue(c) / 255.0) +
+                0.0722 * Linear(GetBValue(c) / 255.0);
+        }
+    }
     ReleaseDC(nullptr, dc);
-    if (c == CLR_INVALID) return -1.0;
-    return 0.2126 * Linear(GetRValue(c) / 255.0)
-         + 0.7152 * Linear(GetGValue(c) / 255.0)
-         + 0.0722 * Linear(GetBValue(c) / 255.0);
+    if (count < 5) return -1.0;
+
+    std::sort(values, values + count);
+    return values[count / 2];
+}
+
+Mode ChooseAutoContrastMode(double luminance) {
+    if (luminance < 0.0) return g_autoContrastMode;
+
+    // Hysteresis avoids rapid black/white switching around the threshold.
+    if (!g_autoInitialized) {
+        g_autoContrastMode = luminance >= 0.40 ? Mode::Black : Mode::White;
+        g_autoInitialized = true;
+    } else if (g_autoContrastMode == Mode::White && luminance >= 0.46) {
+        g_autoContrastMode = Mode::Black;
+    } else if (g_autoContrastMode == Mode::Black && luminance <= 0.34) {
+        g_autoContrastMode = Mode::White;
+    }
+    return g_autoContrastMode;
 }
 
 // Diagnostic only: enumerate the Windows UI Automation tree below Shell_TrayWnd.
@@ -453,13 +495,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER: {
         const double value = SampleTaskbarLuma();
-        // Sampling is diagnostic only; avoid writing an identical entry every timer tick.
         if (value >= 0.0 &&
             (g_lastLoggedLuma < 0.0 || std::abs(value - g_lastLoggedLuma) >= 0.015)) {
-            wchar_t line[100]{};
-            swprintf_s(line, L"Diagnostic pixel luminance changed: %.3f", value);
+            wchar_t line[120]{};
+            swprintf_s(line, L"Taskbar background median luminance: %.3f", value);
             Log(line);
             g_lastLoggedLuma = value;
+        }
+        if (g_mode == Mode::Auto && value >= 0.0) {
+            const Mode target = ChooseAutoContrastMode(value);
+            static Mode lastReportedTarget = Mode::Auto;
+            if (target != lastReportedTarget) {
+                Log(std::wstring(L"Auto contrast target changed to: ") +
+                    (target == Mode::White ? L"White" : L"Black") +
+                    L" (detector only; native styling is not connected yet).");
+                lastReportedTarget = target;
+            }
         }
         return 0;
     }
