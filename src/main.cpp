@@ -828,6 +828,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    // Keep one TrayWhite process per interactive user session so multiple
+    // copies cannot compete for the tray icon or append confusing diagnostics.
+    HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\TrayWhite.SingleInstance.v1");
+    if (!singleInstance) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(singleInstance);
+        return 0;
+    }
+
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = instance;
@@ -839,7 +848,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, L"TrayWhite",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 560, 300,
         nullptr, nullptr, instance, nullptr);
-    if (!hwnd) return 1;
+    if (!hwnd) { CloseHandle(singleInstance); return 1; }
     ShowWindow(hwnd, SW_HIDE);
 
     MSG msg{};
@@ -847,5 +856,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    CloseHandle(singleInstance);
     return 0;
 }
