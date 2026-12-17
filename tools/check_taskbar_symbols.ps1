@@ -25,6 +25,42 @@ try {
     Write-Host "TASKBAR_PDB_AVAILABLE=true"
     Write-Host "Downloaded PDB size: $($file.Length) bytes"
     Write-Host "This confirms availability only; symbol names and offsets still require validation."
+
+    $llvmTool = Get-Command llvm-pdbutil.exe -ErrorAction SilentlyContinue
+    if (-not $llvmTool) {
+        Write-Host "llvm-pdbutil not found; installing LLVM in the disposable CI runner."
+        choco install llvm --yes --no-progress
+        $candidate = Join-Path $env:ProgramFiles "LLVM\\bin\\llvm-pdbutil.exe"
+        if (Test-Path $candidate) {
+            $llvmPath = $candidate
+        } else {
+            $llvmTool = Get-Command llvm-pdbutil.exe -ErrorAction SilentlyContinue
+            if ($llvmTool) { $llvmPath = $llvmTool.Source }
+        }
+    } else {
+        $llvmPath = $llvmTool.Source
+    }
+
+    if ($llvmPath -and (Test-Path $llvmPath)) {
+        Write-Host "Inspecting target PDB global records for Explorer taskbar integration symbols."
+        $required = @("CTaskBand", "CSecondaryTaskBand", "TaskbarHost", "_Ref_count_base")
+        foreach ($term in $required) {
+            $dump = & $llvmPath dump -globals "-include-symbols=$term" $outFile 2>&1
+            $matches = @($dump | Where-Object { $_ -match [regex]::Escape($term) })
+            Write-Host "PDB_SYMBOL[$term]=$($matches.Count -gt 0)"
+            foreach ($line in ($matches | Select-Object -First 8)) {
+                Write-Host "  $line"
+            }
+        }
+        $typeDump = & $llvmPath dump -types "-include-types=CTaskBand|CSecondaryTaskBand|TaskbarHost" $outFile 2>&1
+        $typeMatches = @($typeDump | Where-Object { $_ -match "CTaskBand|CSecondaryTaskBand|TaskbarHost" })
+        Write-Host "PDB_TASKBAR_TYPES_FOUND=$($typeMatches.Count -gt 0)"
+        foreach ($line in ($typeMatches | Select-Object -First 16)) {
+            Write-Host "  $line"
+        }
+    } else {
+        Write-Host "PDB_SYMBOL_INSPECTION=SKIPPED (llvm-pdbutil unavailable)."
+    }
 } catch {
     $status = $null
     if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
