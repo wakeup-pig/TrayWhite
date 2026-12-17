@@ -15,6 +15,7 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
 
@@ -23,6 +24,10 @@ using winrt::Windows::UI::Xaml::Controls::Control;
 using winrt::Windows::UI::Xaml::Controls::TextBlock;
 using winrt::Windows::UI::Xaml::Media::Brush;
 using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
+using winrt::Windows::UI::Xaml::Media::Animation::ColorAnimation;
+using winrt::Windows::UI::Xaml::Media::Animation::Storyboard;
+using winrt::Windows::UI::Xaml::Media::Animation::CubicEase;
+using winrt::Windows::UI::Xaml::Media::Animation::EasingMode;
 using winrt::Windows::UI::Xaml::UIElement;
 using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
@@ -31,7 +36,9 @@ namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
 
 struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
+struct ActiveForegroundAnimation { winrt::weak_ref<TextBlock> element; Storyboard storyboard{ nullptr }; };
 std::vector<SavedForeground> g_savedForegrounds;
+std::vector<ActiveForegroundAnimation> g_activeForegroundAnimations;
 std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
@@ -398,6 +405,61 @@ bool HasSavedForeground(const TextBlock& element) {
     return false;
 }
 
+void StopForegroundAnimation(const TextBlock& element) {
+    for (auto it = g_activeForegroundAnimations.begin(); it != g_activeForegroundAnimations.end();) {
+        auto animatedElement = it->element.get();
+        if (!animatedElement) {
+            it = g_activeForegroundAnimations.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(animatedElement) == winrt::get_abi(element)) {
+            try { it->storyboard.Stop(); } catch (...) {}
+            it = g_activeForegroundAnimations.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void AnimateForegroundColor(const TextBlock& text, const winrt::Windows::UI::Color& targetColor) {
+    auto currentBrush = text.Foreground().try_as<SolidColorBrush>();
+    if (!currentBrush) {
+        text.Foreground(SolidColorBrush(targetColor));
+        return;
+    }
+
+    const auto startColor = currentBrush.Color();
+    const bool alreadyCorrect =
+        startColor.A == targetColor.A &&
+        startColor.R == targetColor.R &&
+        startColor.G == targetColor.G &&
+        startColor.B == targetColor.B;
+    if (alreadyCorrect) return;
+
+    // Replace any in-flight transition for this TextBlock before starting a
+    // short eased color interpolation. Keep the Storyboard alive in the
+    // adapter because Explorer's XAML animation clock is asynchronous.
+    StopForegroundAnimation(text);
+    auto animatedBrush = SolidColorBrush(startColor);
+    text.Foreground(animatedBrush);
+
+    ColorAnimation animation;
+    animation.To(targetColor);
+    animation.Duration(winrt::Windows::UI::Xaml::Duration{
+        winrt::Windows::Foundation::TimeSpan{ 800000 } }); // 80 ms
+    CubicEase easing;
+    easing.EasingMode(EasingMode::EaseInOut);
+    animation.EasingFunction(easing);
+
+    Storyboard storyboard;
+    storyboard.Children().Append(animation);
+    Storyboard::SetTarget(animation, animatedBrush);
+    Storyboard::SetTargetProperty(animation,
+        winrt::Windows::UI::Xaml::PropertyPath(L"Color"));
+    storyboard.Begin();
+    g_activeForegroundAnimations.push_back({ winrt::make_weak(text), storyboard });
+}
+
 void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int mode) {
     if (depth > 28 || changed >= 32) return;
     try {
@@ -409,6 +471,7 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
                 if (text) {
                     std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
                     if (mode == 0) {
+                        StopForegroundAnimation(text);
                         for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
                             auto savedElement = it->element.get();
                             if (!savedElement) {
@@ -427,16 +490,8 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
                         const winrt::Windows::UI::Color color = mode == 1
                             ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
                             : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-                        auto currentBrush = text.Foreground().try_as<SolidColorBrush>();
-                        const bool alreadyCorrect = currentBrush &&
-                            currentBrush.Color().A == color.A &&
-                            currentBrush.Color().R == color.R &&
-                            currentBrush.Color().G == color.G &&
-                            currentBrush.Color().B == color.B;
-                        if (!alreadyCorrect) {
-                            text.Foreground(SolidColorBrush(color));
-                            ++changed;
-                        }
+                        AnimateForegroundColor(text, color);
+                        ++changed;
                     }
                 }
             }
@@ -455,7 +510,6 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
         Log(L"Clock text color operation raised an exception.");
     }
 }
-
 void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
                   : L"----- Primary taskbar XAML probe begin -----");
