@@ -766,7 +766,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
         g_hwnd = hwnd;
         g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
         g_nid = {};
@@ -788,6 +788,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 << L"\". Native tray recoloring is not implemented in this build.";
         Log(startup.str());
         return 0;
+    }
     case WM_TIMER: {
         const double value = SampleTaskbarLuma();
         if (value >= 0.0 &&
