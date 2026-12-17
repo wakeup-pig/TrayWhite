@@ -65,7 +65,7 @@ std::wstring OneLine(const wchar_t* value) {
     if (!value) return L"";
     std::wstring result(value);
     for (auto& ch : result) {
-        if (ch == L'\\r' || ch == L'\\n' || ch == L'\\t' ||
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t' ||
             (ch >= 0 && ch < 0x20)) {
             ch = L' ';
         }
