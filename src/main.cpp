@@ -31,6 +31,8 @@ NOTIFYICONDATAW g_nid{};
 double g_lastLoggedLuma = -1.0;
 Mode g_autoContrastMode = Mode::White;
 bool g_autoInitialized = false;
+ULONGLONG g_lastApplyTick = 0;
+Mode g_lastAppliedMode = Mode::Auto;
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
 
@@ -729,7 +731,20 @@ int EffectiveColorMode() {
 }
 
 void ApplyCurrentModeToTaskbars() {
-    ProbeAllTaskbarXaml(EffectiveColorMode());
+    const Mode effective = g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
+    ProbeAllTaskbarXaml(effective == Mode::White ? 1 : 2);
+    g_lastAppliedMode = effective;
+    g_lastApplyTick = GetTickCount64();
+}
+
+void ApplyCurrentModeIfNeeded() {
+    const Mode effective = g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
+    const ULONGLONG now = GetTickCount64();
+    // Contrast is sampled frequently, but Explorer only needs a command when
+    // the selected color changes or as a low-frequency recovery refresh.
+    if (effective != g_lastAppliedMode || now - g_lastApplyTick >= 10000) {
+        ApplyCurrentModeToTaskbars();
+    }
 }
 
 void ReleaseExplorerHooks() {
@@ -844,7 +859,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 lastReportedTarget = target;
             }
         }
-        ApplyCurrentModeToTaskbars();
+        ApplyCurrentModeIfNeeded();
         return 0;
     }
     case WM_TRAY:
