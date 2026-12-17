@@ -27,7 +27,10 @@ using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 
 namespace {
-constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ReadOnlyProbe.v1";
+constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
+
+struct SavedForeground { TextBlock element{ nullptr }; Brush original{ nullptr }; };
+std::vector<SavedForeground> g_savedForegrounds;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
 
@@ -380,7 +383,58 @@ void WalkXamlTree(const UIElement& element, int depth, int& visited) {
     }
 }
 
-void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
+bool HasSavedForeground(const TextBlock& element) {
+    for (const auto& saved : g_savedForegrounds) {
+        if (winrt::get_abi(saved.element) == winrt::get_abi(element)) return true;
+    }
+    return false;
+}
+
+void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int mode) {
+    if (depth > 28 || changed >= 32) return;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        if (framework) {
+            const auto name = framework.Name();
+            if (name == L"TimeInnerTextBlock" || name == L"DateInnerTextBlock") {
+                auto text = framework.try_as<TextBlock>();
+                if (text) {
+                    if (mode == 0) {
+                        for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
+                            if (winrt::get_abi(it->element) == winrt::get_abi(text)) {
+                                it->element.Foreground(it->original);
+                                it = g_savedForegrounds.erase(it);
+                                ++changed;
+                            } else ++it;
+                        }
+                    } else {
+                        if (!HasSavedForeground(text))
+                            g_savedForegrounds.push_back({ text, text.Foreground() });
+                        const Windows::UI::Color color = mode == 1
+                            ? Windows::UI::Color{ 255, 255, 255, 255 }
+                            : Windows::UI::Color{ 255, 0, 0, 0 };
+                        text.Foreground(SolidColorBrush(color));
+                        ++changed;
+                    }
+                }
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count && changed < 32; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) ApplyNamedClockText(child, depth + 1, changed, mode);
+        }
+    } catch (const winrt::hresult_error& error) {
+        std::wstringstream line;
+        line << L"Clock text color operation HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        Log(L"Clock text color operation raised an exception.");
+    }
+}
+
+void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
                   : L"----- Primary taskbar XAML probe begin -----");
     if (!traywhite::symbols::kAvailable) {
@@ -458,16 +512,16 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
             return;
         }
 
-        Log(L"XamlRoot acquired successfully; read-only Foreground inspection follows; no XAML properties were modified.");
+        Log(L"XamlRoot acquired successfully; targeted clock text operation requested.");
         UIElement content = root.Content();
         if (!content) {
             Log(L"XamlRoot.Content is null.");
             return;
         }
-        int visited = 0;
-        WalkXamlTree(content, 0, visited);
+        int changed = 0;
+        ApplyNamedClockText(content, 0, changed, mode);
         std::wstringstream summary;
-        summary << L"XAML elements visited: " << visited;
+        summary << L"Clock text elements changed/restored: " << changed << L" mode=" << mode;
         Log(summary.str());
     } catch (const winrt::hresult_error& error) {
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
@@ -497,7 +551,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                 wchar_t className[128]{};
                 GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
                 const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
-                ProbeTaskbar(call->hwnd, secondary);
+                ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
             }
         }
     }
