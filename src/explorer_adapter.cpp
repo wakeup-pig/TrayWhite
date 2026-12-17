@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <objbase.h>
+#include <unknwn.h>
 #include <winver.h>
 #include <cstdint>
 #include <algorithm>
@@ -6,6 +8,9 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/base.h>
@@ -207,19 +212,25 @@ void* FindTaskBandInterface(HWND taskbarWindow, std::uintptr_t vtableRva) {
     return nullptr;
 }
 
+extern "C" __declspec(noinline) int __cdecl InvokeTaskbarHostWithSeh(
+    void* functionAddress, void* interfacePointer, void** sharedPair) {
+    __try {
+        using GetTaskbarHostFn = void* (WINAPI*)(void*, void**);
+        reinterpret_cast<GetTaskbarHostFn>(functionAddress)(interfacePointer, sharedPair);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 bool SafeGetTaskbarHost(void* interfacePointer, std::uintptr_t functionRva, void** sharedPair) {
-    using GetTaskbarHostFn = void* (WINAPI*)(void*, void**);
     if (!interfacePointer || !sharedPair) return false;
     HMODULE module = GetModuleHandleW(L"taskbar.dll");
-    auto function = reinterpret_cast<GetTaskbarHostFn>(
-        reinterpret_cast<BYTE*>(module) + functionRva);
-    __try {
-        function(interfacePointer, sharedPair);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log(L"GetTaskbarHost call raised a structured exception; probe stopped safely.");
-        return false;
-    }
+    if (!module) return false;
+    void* functionAddress = reinterpret_cast<BYTE*>(module) + functionRva;
+    if (InvokeTaskbarHostWithSeh(functionAddress, interfacePointer, sharedPair)) return true;
+    Log(L"GetTaskbarHost call raised a structured exception; probe stopped safely.");
+    return false;
 }
 
 bool SafeReadFrameElementOffset(std::uintptr_t functionRva, size_t* offset) {
@@ -242,19 +253,25 @@ bool SafeReadFrameElementOffset(std::uintptr_t functionRva, size_t* offset) {
     return true;
 }
 
+extern "C" __declspec(noinline) int __cdecl InvokeDecrefWithSeh(
+    void* functionAddress, void* controlBlock) {
+    __try {
+        using DecrefFn = void (WINAPI*)(void*);
+        reinterpret_cast<DecrefFn>(functionAddress)(controlBlock);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 bool SafeDecref(void* controlBlock, std::uintptr_t functionRva) {
-    using DecrefFn = void (WINAPI*)(void*);
     if (!controlBlock) return true;
     HMODULE module = GetModuleHandleW(L"taskbar.dll");
-    auto function = reinterpret_cast<DecrefFn>(
-        reinterpret_cast<BYTE*>(module) + functionRva);
-    __try {
-        function(controlBlock);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log(L"Shared pointer control-block release raised a structured exception.");
-        return false;
-    }
+    if (!module) return false;
+    void* functionAddress = reinterpret_cast<BYTE*>(module) + functionRva;
+    if (InvokeDecrefWithSeh(functionAddress, controlBlock)) return true;
+    Log(L"Shared pointer control-block release raised a structured exception.");
+    return false;
 }
 
 void WalkXamlTree(const UIElement& element, int depth, int& visited) {
