@@ -21,6 +21,7 @@ Mode g_mode = Mode::Auto;
 HWND g_hwnd = nullptr;
 UINT g_taskbarCreatedMessage = 0;
 NOTIFYICONDATAW g_nid{};
+double g_lastLoggedLuma = -1.0;
 
 std::wstring DataDir() {
     wchar_t* p = nullptr;
@@ -213,6 +214,8 @@ void InspectSecondaryTaskbar(IUIAutomation* automation, HWND hwnd, int index) {
             BSTR name = nullptr, className = nullptr, automationId = nullptr, frameworkId = nullptr;
             CONTROLTYPEID type = 0;
             RECT rect{};
+            BOOL isOffscreen = FALSE;
+            element->get_CurrentIsOffscreen(&isOffscreen);
             element->get_CurrentName(&name);
             element->get_CurrentClassName(&className);
             element->get_CurrentAutomationId(&automationId);
@@ -433,10 +436,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER: {
         const double value = SampleTaskbarLuma();
-        if (value >= 0.0) {
+        // Sampling is diagnostic only; avoid writing an identical entry every timer tick.
+        if (value >= 0.0 &&
+            (g_lastLoggedLuma < 0.0 || std::abs(value - g_lastLoggedLuma) >= 0.015)) {
             wchar_t line[100]{};
-            swprintf_s(line, L"Sampled pixel luminance: %.3f", value);
+            swprintf_s(line, L"Diagnostic pixel luminance changed: %.3f", value);
             Log(line);
+            g_lastLoggedLuma = value;
         }
         return 0;
     }
