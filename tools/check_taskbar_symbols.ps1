@@ -62,17 +62,27 @@ try {
         $publicDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-publics.txt"
         $prettyDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-pretty.txt"
         $prettyGlobalsFile = Join-Path $env:RUNNER_TEMP "taskbar-pretty-globals.txt"
+        $moduleSymbolsFile = Join-Path $env:RUNNER_TEMP "taskbar-module-symbols.txt"
+        $prettyModuleSymbolsFile = Join-Path $env:RUNNER_TEMP "taskbar-pretty-module-symbols.txt"
         & $llvmPath dump -publics $outFile 2>&1 | Out-File -FilePath $publicDumpFile -Encoding utf8
         & $llvmPath pretty -classes -include-types="CTaskBand|CSecondaryTaskBand|TaskbarHost" $outFile 2>&1 |
             Out-File -FilePath $prettyDumpFile -Encoding utf8
         & $llvmPath pretty -globals -include-symbols="CTaskBand|CSecondaryTaskBand|TaskbarHost|_Ref_count_base" $outFile 2>&1 |
             Out-File -FilePath $prettyGlobalsFile -Encoding utf8
+        & $llvmPath dump -symbols $outFile 2>&1 |
+            Out-File -FilePath $moduleSymbolsFile -Encoding utf8
+        & $llvmPath pretty -module-syms -include-symbols="GetTaskbarHost|FrameHeight|_Decref|ITaskListWndSite" $outFile 2>&1 |
+            Out-File -FilePath $prettyModuleSymbolsFile -Encoding utf8
 
         $typeMatches = @(Select-String -Path $typeDumpFile -Pattern "CTaskBand|CSecondaryTaskBand|TaskbarHost" |
             Select-Object -First 24)
         $prettyMatches = @(Select-String -Path $prettyDumpFile -Pattern "CTaskBand|CSecondaryTaskBand|TaskbarHost" |
             Select-Object -First 24)
         $prettyGlobalMatches = @(Select-String -Path $prettyGlobalsFile -Pattern "GetTaskbarHost|FrameHeight|_Decref|vftable" |
+            Select-Object -First 32)
+        $moduleMatches = @(Select-String -Path $moduleSymbolsFile -Pattern "GetTaskbarHost|FrameHeight|_Decref|ITaskListWndSite" |
+            Select-Object -First 32)
+        $prettyModuleMatches = @(Select-String -Path $prettyModuleSymbolsFile -Pattern "GetTaskbarHost|FrameHeight|_Decref|ITaskListWndSite" |
             Select-Object -First 32)
         Write-Host "PDB_TASKBAR_TYPES_FOUND=$($typeMatches.Count -gt 0)"
         Write-Host "PDB_PRETTY_TASKBAR_TYPES_FOUND=$($prettyMatches.Count -gt 0)"
@@ -83,6 +93,10 @@ try {
         foreach ($line in $prettyGlobalMatches) {
             Write-Host "  SYMBOL $($line.Line)"
         }
+        Write-Host "PDB_MODULE_TASKBAR_METHODS_FOUND=$($moduleMatches.Count -gt 0)"
+        foreach ($line in $moduleMatches) { Write-Host "  MODULE $($line.Line)" }
+        Write-Host "PDB_PRETTY_MODULE_TASKBAR_METHODS_FOUND=$($prettyModuleMatches.Count -gt 0)"
+        foreach ($line in $prettyModuleMatches) { Write-Host "  MODULE_SYMBOL $($line.Line)" }
 
         $targetMethods = @(
             "CTaskBand::CTaskBand",
