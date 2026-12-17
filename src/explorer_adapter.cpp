@@ -12,11 +12,16 @@
 #undef GetCurrentTime
 #endif
 #include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
 
 using winrt::Windows::UI::Xaml::FrameworkElement;
+using winrt::Windows::UI::Xaml::Controls::Control;
+using winrt::Windows::UI::Xaml::Controls::TextBlock;
+using winrt::Windows::UI::Xaml::Media::Brush;
+using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
 using winrt::Windows::UI::Xaml::UIElement;
 using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
@@ -300,6 +305,63 @@ bool SafeDecref(void* controlBlock, std::uintptr_t functionRva) {
     return false;
 }
 
+std::wstring OneLineText(std::wstring value) {
+    for (auto& ch : value) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+    }
+    if (value.size() > 96) value.resize(96);
+    return value;
+}
+
+void LogBrush(const std::wstring& prefix, const Brush& brush) {
+    if (!brush) {
+        Log(prefix + L" Foreground=<null>");
+        return;
+    }
+    std::wstringstream line;
+    auto solid = brush.try_as<SolidColorBrush>();
+    if (solid) {
+        const auto color = solid.Color();
+        line << prefix << L" Foreground=SolidColorBrush"
+             << L" A=" << static_cast<unsigned>(color.A)
+             << L" R=" << static_cast<unsigned>(color.R)
+             << L" G=" << static_cast<unsigned>(color.G)
+             << L" B=" << static_cast<unsigned>(color.B);
+    } else {
+        const auto brushClass = winrt::get_class_name(brush);
+        line << prefix << L" ForegroundBrush=" << brushClass.c_str();
+    }
+    Log(line.str());
+}
+
+void InspectForeground(const FrameworkElement& element) {
+    try {
+        const auto name = OneLineText(element.Name().c_str());
+        auto textBlock = element.try_as<TextBlock>();
+        if (textBlock) {
+            const auto text = OneLineText(textBlock.Text().c_str());
+            std::wstring prefix = L"TextBlock name=\"" + name + L"\" text=\"" + text + L"\"";
+            LogBrush(prefix, textBlock.Foreground());
+            return;
+        }
+
+        auto control = element.try_as<Control>();
+        if (control) {
+            const auto className = winrt::get_class_name(control);
+            std::wstring prefix = L"Control class=\"" + std::wstring(className.c_str()) +
+                                  L"\" name=\"" + name + L"\"";
+            LogBrush(prefix, control.Foreground());
+        }
+    } catch (const winrt::hresult_error& error) {
+        std::wstringstream line;
+        line << L"Foreground inspection HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        Log(L"Foreground inspection raised an unexpected exception.");
+    }
+}
+
 void WalkXamlTree(const UIElement& element, int depth, int& visited) {
     if (depth > 28 || visited >= 600) return;
     ++visited;
@@ -315,6 +377,7 @@ void WalkXamlTree(const UIElement& element, int depth, int& visited) {
                  << L" size=" << frameworkElement.ActualWidth()
                  << L"x" << frameworkElement.ActualHeight();
             Log(line.str());
+            InspectForeground(frameworkElement);
         }
 
         const int childCount = VisualTreeHelper::GetChildrenCount(element);
@@ -410,7 +473,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary) {
             return;
         }
 
-        Log(L"XamlRoot acquired successfully; no XAML properties were modified.");
+        Log(L"XamlRoot acquired successfully; read-only Foreground inspection follows; no XAML properties were modified.");
         UIElement content = root.Content();
         if (!content) {
             Log(L"XamlRoot.Content is null.");
