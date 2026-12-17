@@ -796,6 +796,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_taskbarCreatedMessage && msg == g_taskbarCreatedMessage) {
         AddTrayIcon();
         Log(L"Explorer taskbar recreated; notification icon registered again.");
+        // Explorer may have restarted and discarded all thread hooks and DLL state.
+        g_explorerHooks.clear();
+        ApplyCurrentModeToTaskbars();
         return 0;
     }
     switch (msg) {
@@ -809,7 +812,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAY;
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        lstrcpynW(g_nid.szTip, L"TrayWhite - prototype", ARRAYSIZE(g_nid.szTip));
+        lstrcpynW(g_nid.szTip, L"TrayWhite - experimental clock text coloring", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
         SetTimer(hwnd, kTimer, 1500, nullptr);
         SetStartup(true);
@@ -818,7 +821,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::wstringstream startup;
         startup << L"Started. PID=" << GetCurrentProcessId()
                 << L" executable=\"" << executablePath
-                << L"\". Native tray recoloring is not implemented in this build.";
+                << L"\". Experimental native clock text coloring build.";
         Log(startup.str());
         return 0;
     }
@@ -837,7 +840,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (target != lastReportedTarget) {
                 Log(std::wstring(L"Auto contrast target changed to: ") +
                     (target == Mode::White ? L"White" : L"Black") +
-                    L" (detector only; native styling is not connected yet).");
+                    L" (clock text color command dispatched).");
                 lastReportedTarget = target;
             }
         }
