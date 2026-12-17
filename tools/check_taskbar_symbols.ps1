@@ -59,11 +59,37 @@ try {
             }
         }
 
+        $publicDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-publics.txt"
+        $prettyDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-pretty.txt"
+        & $llvmPath dump -publics $outFile 2>&1 | Out-File -FilePath $publicDumpFile -Encoding utf8
+        & $llvmPath pretty -classes -include-types="CTaskBand|CSecondaryTaskBand|TaskbarHost" $outFile 2>&1 |
+            Out-File -FilePath $prettyDumpFile -Encoding utf8
+
         $typeMatches = @(Select-String -Path $typeDumpFile -Pattern "CTaskBand|CSecondaryTaskBand|TaskbarHost" |
             Select-Object -First 24)
+        $prettyMatches = @(Select-String -Path $prettyDumpFile -Pattern "CTaskBand|CSecondaryTaskBand|TaskbarHost" |
+            Select-Object -First 24)
         Write-Host "PDB_TASKBAR_TYPES_FOUND=$($typeMatches.Count -gt 0)"
-        foreach ($line in $typeMatches) {
+        Write-Host "PDB_PRETTY_TASKBAR_TYPES_FOUND=$($prettyMatches.Count -gt 0)"
+        foreach ($line in $prettyMatches) {
             Write-Host "  $($line.Line)"
+        }
+
+        $targetMethods = @(
+            "CTaskBand::CTaskBand",
+            "CSecondaryTaskBand::InitModelAndHost",
+            "TaskbarHost::TryLoadTaskbarFrameFromXamlExtension",
+            "TaskbarHost::SetTheme",
+            "XamlRoot"
+        )
+        foreach ($term in $targetMethods) {
+            $globalHits = @(Select-String -Path $globalDumpFile -Pattern ([regex]::Escape($term)) |
+                Select-Object -First 6)
+            $publicHits = @(Select-String -Path $publicDumpFile -Pattern ([regex]::Escape($term)) |
+                Select-Object -First 6)
+            Write-Host "PDB_METHOD[$term] global=$($globalHits.Count -gt 0) public=$($publicHits.Count -gt 0)"
+            foreach ($line in $globalHits) { Write-Host "  GLOBAL $($line.Line)" }
+            foreach ($line in $publicHits) { Write-Host "  PUBLIC $($line.Line)" }
         }
     } else {
         Write-Host "PDB_SYMBOL_INSPECTION=SKIPPED (llvm-pdbutil unavailable)."
