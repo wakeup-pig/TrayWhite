@@ -313,53 +313,38 @@ std::wstring OneLineText(std::wstring value) {
     return value;
 }
 
-void LogBrush(const std::wstring& prefix, const Brush& brush) {
-    if (!brush) {
-        Log(prefix + L" Foreground=<null>");
-        return;
-    }
-    std::wstringstream line;
+std::wstring BrushDescription(const Brush& brush) {
+    if (!brush) return L"<null>";
     auto solid = brush.try_as<SolidColorBrush>();
     if (solid) {
         const auto color = solid.Color();
-        line << prefix << L" Foreground=SolidColorBrush"
-             << L" A=" << static_cast<unsigned>(color.A)
-             << L" R=" << static_cast<unsigned>(color.R)
-             << L" G=" << static_cast<unsigned>(color.G)
-             << L" B=" << static_cast<unsigned>(color.B);
-    } else {
-        const auto brushClass = winrt::get_class_name(brush);
-        line << prefix << L" ForegroundBrush=" << brushClass.c_str();
+        std::wstringstream value;
+        value << L"SolidColorBrush(A=" << static_cast<unsigned>(color.A)
+              << L",R=" << static_cast<unsigned>(color.R)
+              << L",G=" << static_cast<unsigned>(color.G)
+              << L",B=" << static_cast<unsigned>(color.B) << L")";
+        return value.str();
     }
-    Log(line.str());
+    const auto brushClass = winrt::get_class_name(brush);
+    return std::wstring(brushClass.c_str());
 }
 
-void InspectForeground(const FrameworkElement& element) {
+std::wstring ForegroundDescription(const FrameworkElement& element) {
     try {
-        const auto name = OneLineText(element.Name().c_str());
         auto textBlock = element.try_as<TextBlock>();
-        if (textBlock) {
-            const auto text = OneLineText(textBlock.Text().c_str());
-            std::wstring prefix = L"TextBlock name=\"" + name + L"\" text=\"" + text + L"\"";
-            LogBrush(prefix, textBlock.Foreground());
-            return;
-        }
+        if (textBlock) return BrushDescription(textBlock.Foreground());
 
         auto control = element.try_as<Control>();
-        if (control) {
-            const auto className = winrt::get_class_name(control);
-            std::wstring prefix = L"Control class=\"" + std::wstring(className.c_str()) +
-                                  L"\" name=\"" + name + L"\"";
-            LogBrush(prefix, control.Foreground());
-        }
+        if (control) return BrushDescription(control.Foreground());
     } catch (const winrt::hresult_error& error) {
-        std::wstringstream line;
-        line << L"Foreground inspection HRESULT=0x" << std::hex
-             << static_cast<unsigned long>(error.code());
-        Log(line.str());
+        std::wstringstream value;
+        value << L"<HRESULT=0x" << std::hex
+              << static_cast<unsigned long>(error.code()) << L">";
+        return value.str();
     } catch (...) {
-        Log(L"Foreground inspection raised an unexpected exception.");
+        return L"<inspection-exception>";
     }
+    return L"<no-foreground-property>";
 }
 
 void WalkXamlTree(const UIElement& element, int depth, int& visited) {
@@ -375,9 +360,9 @@ void WalkXamlTree(const UIElement& element, int depth, int& visited) {
                  << L" class=\"" << className.c_str()
                  << L"\" name=\"" << name.c_str() << L"\""
                  << L" size=" << frameworkElement.ActualWidth()
-                 << L"x" << frameworkElement.ActualHeight();
+                 << L"x" << frameworkElement.ActualHeight()
+                 << L" foreground=" << ForegroundDescription(frameworkElement);
             Log(line.str());
-            InspectForeground(frameworkElement);
         }
 
         const int childCount = VisualTreeHelper::GetChildrenCount(element);
