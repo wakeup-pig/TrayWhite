@@ -90,7 +90,7 @@ bool RvaInSection(HMODULE module, DWORD rva, bool requireExecutable) {
     if (!IsReadable(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE ||
         nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        dos->e_lfanew >= nt->OptionalHeader.SizeOfImage ||
+        static_cast<DWORD>(dos->e_lfanew) >= nt->OptionalHeader.SizeOfImage ||
         rva >= nt->OptionalHeader.SizeOfImage) return false;
 
     const auto* sections = IMAGE_FIRST_SECTION(nt);
