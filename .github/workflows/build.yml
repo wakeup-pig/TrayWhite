@@ -35,6 +35,7 @@ jobs:
             ${{ runner.temp }}/taskbar-pretty-globals.txt
             ${{ runner.temp }}/taskbar-module-symbols.txt
             ${{ runner.temp }}/taskbar-pretty-module-symbols.txt
+            ${{ runner.temp }}/taskbar-externals.txt
           if-no-files-found: ignore
 
       - name: Build
