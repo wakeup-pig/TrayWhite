@@ -5,6 +5,7 @@
 #include <UIAutomation.h>
 #include <tlhelp32.h>
 #include <cwctype>
+#include <cwchar>
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
