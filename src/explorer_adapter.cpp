@@ -411,8 +411,8 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
                         if (!HasSavedForeground(text))
                             g_savedForegrounds.push_back({ text, text.Foreground() });
                         const winrt::Windows::UI::Color color = mode == 1
-                            ? Windows::UI::Color{ 255, 255, 255, 255 }
-                            : Windows::UI::Color{ 255, 0, 0, 0 };
+                            ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+                            : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
                         text.Foreground(SolidColorBrush(color));
                         ++changed;
                     }
