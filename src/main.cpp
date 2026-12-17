@@ -124,7 +124,7 @@ BOOL CALLBACK LogTaskbarWindows(HWND hwnd, LPARAM parameter) {
     line << L"TaskbarWindow[" << context->count << L"] class=\"" << className
          << L"\" hwnd=" << hwnd << L" pid=" << pid
          << L" rect=(" << rect.left << L"," << rect.top << L","
-         << rect.right << L"," << rect.bottom << L") monitor=(
+         << rect.right << L"," << rect.bottom << L") monitor=("
          << mi.rcMonitor.left << L"," << mi.rcMonitor.top << L","
          << mi.rcMonitor.right << L"," << mi.rcMonitor.bottom << L")";
     Log(line.str());
