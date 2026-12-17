@@ -173,15 +173,10 @@ double SampleTaskbarLuma() {
 Mode ChooseAutoContrastMode(double luminance) {
     if (luminance < 0.0) return g_autoContrastMode;
 
-    // Hysteresis avoids rapid black/white switching around the threshold.
-    if (!g_autoInitialized) {
-        g_autoContrastMode = luminance >= 0.40 ? Mode::Black : Mode::White;
-        g_autoInitialized = true;
-    } else if (g_autoContrastMode == Mode::White && luminance >= 0.46) {
-        g_autoContrastMode = Mode::Black;
-    } else if (g_autoContrastMode == Mode::Black && luminance <= 0.34) {
-        g_autoContrastMode = Mode::White;
-    }
+    // Use one threshold in both directions so Auto responds on the next
+    // 100 ms sampling tick instead of waiting for a hysteresis band.
+    g_autoContrastMode = luminance >= 0.40 ? Mode::Black : Mode::White;
+    g_autoInitialized = true;
     return g_autoContrastMode;
 }
 
