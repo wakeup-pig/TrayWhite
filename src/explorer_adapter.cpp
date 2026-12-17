@@ -8,6 +8,7 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#include <mutex>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
@@ -31,6 +32,7 @@ constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand
 
 struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
 std::vector<SavedForeground> g_savedForegrounds;
+std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
 
@@ -405,6 +407,7 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
             if (name == L"TimeInnerTextBlock" || name == L"DateInnerTextBlock") {
                 auto text = framework.try_as<TextBlock>();
                 if (text) {
+                    std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
                     if (mode == 0) {
                         for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
                             auto savedElement = it->element.get();
