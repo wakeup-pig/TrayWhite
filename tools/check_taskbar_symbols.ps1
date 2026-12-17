@@ -30,7 +30,7 @@ try {
     if (-not $llvmTool) {
         Write-Host "llvm-pdbutil not found; installing LLVM in the disposable CI runner."
         choco install llvm --yes --no-progress
-        $candidate = Join-Path $env:ProgramFiles "LLVM\\bin\\llvm-pdbutil.exe"
+        $candidate = Join-Path $env:ProgramFiles "LLVM\bin\llvm-pdbutil.exe"
         if (Test-Path $candidate) {
             $llvmPath = $candidate
         } else {
@@ -43,20 +43,27 @@ try {
 
     if ($llvmPath -and (Test-Path $llvmPath)) {
         Write-Host "Inspecting target PDB global records for Explorer taskbar integration symbols."
+        Write-Host "Dumping target PDB global symbols and type records."
+        $globalDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-globals.txt"
+        $typeDumpFile = Join-Path $env:RUNNER_TEMP "taskbar-types.txt"
+        & $llvmPath dump -globals $outFile 2>&1 | Out-File -FilePath $globalDumpFile -Encoding utf8
+        & $llvmPath dump -types $outFile 2>&1 | Out-File -FilePath $typeDumpFile -Encoding utf8
+
         $required = @("CTaskBand", "CSecondaryTaskBand", "TaskbarHost", "_Ref_count_base")
         foreach ($term in $required) {
-            $dump = & $llvmPath dump -globals "-include-symbols=$term" $outFile 2>&1
-            $matches = @($dump | Where-Object { $_ -match [regex]::Escape($term) })
-            Write-Host "PDB_SYMBOL[$term]=$($matches.Count -gt 0)"
-            foreach ($line in ($matches | Select-Object -First 8)) {
-                Write-Host "  $line"
+            $matches = @(Select-String -Path $globalDumpFile -Pattern ([regex]::Escape($term)) |
+                Select-Object -First 8)
+            Write-Host "PDB_GLOBAL_SYMBOL[$term]=$($matches.Count -gt 0)"
+            foreach ($line in $matches) {
+                Write-Host "  $($line.Line)"
             }
         }
-        $typeDump = & $llvmPath dump -types "-include-types=CTaskBand|CSecondaryTaskBand|TaskbarHost" $outFile 2>&1
-        $typeMatches = @($typeDump | Where-Object { $_ -match "CTaskBand|CSecondaryTaskBand|TaskbarHost" })
+
+        $typeMatches = @(Select-String -Path $typeDumpFile -Pattern "CTaskBand|CSecondaryTaskBand|TaskbarHost" |
+            Select-Object -First 24)
         Write-Host "PDB_TASKBAR_TYPES_FOUND=$($typeMatches.Count -gt 0)"
-        foreach ($line in ($typeMatches | Select-Object -First 16)) {
-            Write-Host "  $line"
+        foreach ($line in $typeMatches) {
+            Write-Host "  $($line.Line)"
         }
     } else {
         Write-Host "PDB_SYMBOL_INSPECTION=SKIPPED (llvm-pdbutil unavailable)."
