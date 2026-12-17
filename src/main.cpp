@@ -91,23 +91,22 @@ void InspectTaskbarUi() {
         return;
     }
 
-    IUIAutomationElement* root = nullptr;
-    IUIAutomationCondition* condition = nullptr;
     IUIAutomationElement* taskbar = nullptr;
-    VARIANT id;
-    VariantInit(&id);
-    id.vt = VT_BSTR;
-    id.bstrVal = SysAllocString(L"Shell_TrayWnd");
-
-    hr = automation->GetRootElement(&root);
-    if (SUCCEEDED(hr) && root)
-        hr = automation->CreatePropertyCondition(UIA_AutomationIdPropertyId, id, &condition);
-    if (SUCCEEDED(hr) && condition && root)
-        hr = root->FindFirst(TreeScope_Descendants, condition, &taskbar);
-    VariantClear(&id);
+    HWND taskbarHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (taskbarHwnd) {
+        DWORD taskbarPid = 0;
+        GetWindowThreadProcessId(taskbarHwnd, &taskbarPid);
+        wchar_t windowInfo[160]{};
+        swprintf_s(windowInfo, L"Shell_TrayWnd HWND=%p PID=%lu",
+                   taskbarHwnd, taskbarPid);
+        Log(windowInfo);
+        hr = automation->ElementFromHandle(taskbarHwnd, &taskbar);
+    } else {
+        hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    }
 
     if (FAILED(hr) || !taskbar) {
-        Log(L"UIA inspection: Shell_TrayWnd was not found in the UI Automation tree.");
+        Log(L"UIA inspection: could not obtain the Shell_TrayWnd element directly from its HWND.");
     } else {
         IUIAutomationCondition* all = nullptr;
         IUIAutomationElementArray* elements = nullptr;
@@ -168,8 +167,6 @@ void InspectTaskbarUi() {
     }
 
     if (taskbar) taskbar->Release();
-    if (condition) condition->Release();
-    if (root) root->Release();
     automation->Release();
     if (uninitialize) CoUninitialize();
     Log(L"UIA inspection finished. Review traywhite.log.");
