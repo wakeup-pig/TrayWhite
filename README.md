@@ -51,3 +51,10 @@ The diagnostic is read-only. It does not inject code into Explorer, modify XAML 
 The native taskbar is hosted by Explorer and contains XAML elements. UI Automation can help identify accessible elements, but it does not provide a general-purpose API for changing their XAML properties. A production implementation needs a version-aware and reversible integration with the Explorer-hosted XAML tree. Private offsets or undocumented hooks must be isolated, validated against the target build, and guarded so unsupported layouts fail safely rather than destabilizing Explorer.
 
 Do not claim native recoloring is complete until the implementation has been exercised on the target Windows build and the original tray interactions and colors are verified after mode changes, fullscreen transitions, Explorer restarts, and application exit.
+
+
+## Native XAML inspection prototype
+
+- Adds an explicit `Inspect native taskbar XAML (read-only)` command. When selected, it temporarily installs a thread-specific `WH_CALLWNDPROC` hook into the verified Explorer taskbar thread, loads the matching-symbol adapter, requests a one-shot XAML tree inspection, then removes the hook. The adapter refuses to probe when the embedded PDB GUID/Age or expected taskbar symbols do not match.
+
+This is a diagnostic-only operation. It does not change any native taskbar foreground, background, icon, or theme properties. It is not the production recoloring feature.
