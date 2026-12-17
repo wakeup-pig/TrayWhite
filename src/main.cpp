@@ -16,6 +16,7 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#include "taskbar_symbols.generated.h"
 
 namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
@@ -287,6 +288,23 @@ void LogTaskbarModuleIdentity(const std::wstring& path) {
                         line << L"taskbar.dll PDB identity: file=\"" << wideName
                              << L"\" guid=" << guidText << L" age=" << age;
                         Log(line.str());
+                        if (!traywhite::symbols::kAvailable) {
+                            Log(L"Explorer adapter capability: disabled; matching PDB symbol metadata was not generated.");
+                        } else {
+                            GUID expectedGuid{};
+                            const HRESULT parseResult = CLSIDFromString(
+                                traywhite::symbols::kPdbGuid, &expectedGuid);
+                            const bool identityMatches =
+                                SUCCEEDED(parseResult) &&
+                                IsEqualGUID(pdbGuid, expectedGuid) &&
+                                age == traywhite::symbols::kPdbAge;
+                            std::wstringstream capability;
+                            capability << L"Explorer adapter symbol identity: "
+                                       << (identityMatches ? L"MATCH" : L"MISMATCH")
+                                       << L"; expected GUID=" << traywhite::symbols::kPdbGuid
+                                       << L" age=" << traywhite::symbols::kPdbAge;
+                            Log(capability.str());
+                        }
                         found = true;
                         break;
                     }
