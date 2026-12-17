@@ -256,7 +256,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         g_hwnd = hwnd;
-        g_taskbarCreatedMessage = RegisterWindowMessageW(L\"TaskbarCreated\");
+        g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
         g_nid = {};
         g_nid.cbSize = sizeof(g_nid);
         g_nid.hWnd = hwnd;
