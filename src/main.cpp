@@ -178,41 +178,49 @@ Mode ChooseAutoContrastMode(double luminance) {
 void UpdateAutoContrastMode(double luminance) {
     if (luminance < 0.0) return;
 
-    // A brief stability window filters rapid taskbar luminance reversals
-    // (for example, repeated Show Desktop clicks) without slowing normal
-    // desktop/full-screen transitions excessively.
-    constexpr ULONGLONG kAutoSwitchDebounceMs = 200;
+    // Hysteresis prevents threshold chatter: once White, require a clearly
+    // bright surface to switch to Black; once Black, require a clearly dark
+    // surface to switch to White. Two consecutive 50 ms samples confirm it.
+    constexpr double kSwitchToBlackLuminance = 0.44;
+    constexpr double kSwitchToWhiteLuminance = 0.36;
+    constexpr unsigned int kRequiredStableSamples = 2;
     static Mode pendingMode = Mode::Auto;
-    static ULONGLONG pendingSince = 0;
-
-    const Mode target = ChooseAutoContrastMode(luminance);
-    const ULONGLONG now = GetTickCount64();
+    static unsigned int pendingSamples = 0;
 
     if (!g_autoInitialized) {
-        g_autoContrastMode = target;
+        g_autoContrastMode = ChooseAutoContrastMode(luminance);
         g_autoInitialized = true;
         pendingMode = Mode::Auto;
-        pendingSince = 0;
+        pendingSamples = 0;
         return;
+    }
+
+    Mode target = g_autoContrastMode;
+    if (g_autoContrastMode == Mode::White &&
+        luminance >= kSwitchToBlackLuminance) {
+        target = Mode::Black;
+    } else if (g_autoContrastMode == Mode::Black &&
+               luminance <= kSwitchToWhiteLuminance) {
+        target = Mode::White;
     }
 
     if (target == g_autoContrastMode) {
         pendingMode = Mode::Auto;
-        pendingSince = 0;
+        pendingSamples = 0;
         return;
     }
 
     if (pendingMode != target) {
         pendingMode = target;
-        pendingSince = now;
+        pendingSamples = 1;
         return;
     }
 
-    if (now - pendingSince >= kAutoSwitchDebounceMs) {
+    if (++pendingSamples >= kRequiredStableSamples) {
         g_autoContrastMode = target;
         pendingMode = Mode::Auto;
-        pendingSince = 0;
-        Log(std::wstring(L"Auto contrast state stabilized; switching to: ") +
+        pendingSamples = 0;
+        Log(std::wstring(L"Auto contrast state confirmed by consecutive samples; switching to: ") +
             (target == Mode::White ? L"White" : L"Black") + L".");
     }
 }
@@ -861,7 +869,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite - experimental clock text coloring", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
-        SetTimer(hwnd, kTimer, 100, nullptr);
+        SetTimer(hwnd, kTimer, 50, nullptr);
         SetStartup(true);
         wchar_t executablePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
