@@ -1,30 +1,50 @@
-# TrayWhite — Windows cloud-build prototype
+# TrayWhite — Windows x64 engineering prototype
 
-**Important status:** this package builds a Windows x64 prototype. It does **not** yet recolor the native Windows 11 clock/date/Wi-Fi/volume/battery controls. Do not treat this as the finished TrayWhite application.
+> **Status: diagnostic prototype, not a finished tray recoloring utility.**
+> This build does not yet recolor the native Windows 11 clock/date/network/volume/battery controls. Do not use it as evidence that the requested feature is implemented.
 
-## Build without installing Visual Studio locally
+## Current prototype behavior
 
-1. Sign in to GitHub and create a new empty repository named `TrayWhite`.
-2. Extract this ZIP and upload its contents to the repository root (including the hidden `.github` folder).
-3. Open the repository's **Actions** tab.
-4. If prompted, enable GitHub Actions.
-5. Select **Build TrayWhite (Windows x64)** and click **Run workflow**.
-6. When the run completes, open it and download the artifact named `TrayWhite-windows-x64-prototype`.
+- Creates a small Win32 tray application with an Auto / White / Black menu.
+- Registers the executable in the current user's Run key when it starts.
+- Samples one pixel near the bottom-right of the primary monitor and records luminance diagnostics.
+- Can inspect the native taskbar window through Microsoft UI Automation.
+- Logs UI Automation control type, process ID, control/content flags, class name, automation ID, framework ID, accessible name, and bounding rectangle for up to 500 descendants.
+- Opens the diagnostic log after the inspection.
 
-The cloud runner uses Microsoft's hosted Windows build environment with CMake and MSVC. You do not need to install Visual Studio or a compiler on your PC.
+The UI Automation inspection starts from the actual `Shell_TrayWnd` HWND using `IUIAutomation::ElementFromHandle`, rather than searching the desktop automation tree for a matching AutomationId.
 
-## What this prototype currently does
+## Build
 
-- Creates a small Win32 tray application.
-- Adds a tray menu with Auto / White / Black labels.
-- Registers itself in the current user's Run key on launch.
-- Samples one pixel near the bottom-right of the primary monitor and writes luminance diagnostics to `%LOCALAPPDATA%\TrayWhite\traywhite.log`.
+The GitHub Actions workflow builds a Windows x64 executable using the hosted Windows runner, CMake, and MSVC. A local Visual Studio installation is not required.
 
-## What is not implemented
+1. Open the repository's **Actions** tab.
+2. Select **Build TrayWhite (Windows x64)**.
+3. Open a successful run and download `TrayWhite-windows-x64-prototype`.
+4. Extract the ZIP and run `TrayWhite.exe` on a Windows test machine.
 
-- No Explorer injection.
-- No XAML styling or native system tray recoloring.
-- Auto/White/Black currently do not change Windows tray colors.
-- No validation yet on Windows 11 build 26300.10251 or with TranslucentTB.
+## Collecting taskbar diagnostics
 
-The native tray recoloring adapter is the main engineering milestone still outstanding. It must be developed and tested on the target Windows build before claiming the requested feature works.
+1. Start TrayWhite.
+2. Right-click its notification-area icon.
+3. Select **Inspect taskbar UI (diagnostic)**.
+4. TrayWhite writes the inspection output to:
+   `%LOCALAPPDATA%\TrayWhite\traywhite.log`
+5. The log opens automatically when the inspection completes.
+
+The diagnostic is read-only. It does not inject code into Explorer, modify XAML styles, or change native tray colors.
+
+## Not implemented
+
+- Native XAML foreground/color modification for clock, date, network, volume, and battery.
+- Automatic light/dark taskbar background classification suitable for production.
+- Correct behavior across fullscreen applications, multiple monitors, and dynamic wallpaper/transparency changes.
+- Explorer restart detection and reinitialization.
+- Reliable restoration of native XAML values on exit.
+- Compatibility validation on Windows 11 26H2 build 26300.10251 with TranslucentTB.
+
+## Engineering constraints
+
+The native taskbar is hosted by Explorer and contains XAML elements. UI Automation can help identify accessible elements, but it does not provide a general-purpose API for changing their XAML properties. A production implementation needs a version-aware and reversible integration with the Explorer-hosted XAML tree. Private offsets or undocumented hooks must be isolated, validated against the target build, and guarded so unsupported layouts fail safely rather than destabilizing Explorer.
+
+Do not claim native recoloring is complete until the implementation has been exercised on the target Windows build and the original tray interactions and colors are verified after mode changes, fullscreen transitions, Explorer restarts, and application exit.
