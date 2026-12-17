@@ -586,10 +586,39 @@ bool ProbeExplorerXaml(HWND taskbar) {
         Log(L"XAML probe skipped: taskbar window is unavailable.");
         return false;
     }
+    wchar_t taskbarClass[128]{};
+    GetClassNameW(taskbar, taskbarClass, ARRAYSIZE(taskbarClass));
+    if (wcscmp(taskbarClass, L"Shell_TrayWnd") != 0 &&
+        wcscmp(taskbarClass, L"Shell_SecondaryTrayWnd") != 0) {
+        Log(L"XAML probe skipped: target HWND is not a supported Explorer taskbar window.");
+        return false;
+    }
+
     DWORD processId = 0;
     const DWORD threadId = GetWindowThreadProcessId(taskbar, &processId);
     if (!threadId || !processId) {
         Log(L"XAML probe skipped: taskbar thread could not be identified.");
+        return false;
+    }
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) {
+        Log(L"XAML probe skipped: Explorer process identity could not be queried.");
+        return false;
+    }
+    wchar_t imagePath[MAX_PATH]{};
+    DWORD imagePathLength = ARRAYSIZE(imagePath);
+    const BOOL gotImagePath = QueryFullProcessImageNameW(
+        process, 0, imagePath, &imagePathLength);
+    CloseHandle(process);
+    if (!gotImagePath) {
+        Log(L"XAML probe skipped: Explorer image path could not be read.");
+        return false;
+    }
+    const wchar_t* imageName = wcsrchr(imagePath, L'\\');
+    imageName = imageName ? imageName + 1 : imagePath;
+    if (_wcsicmp(imageName, L"explorer.exe") != 0) {
+        Log(L"XAML probe skipped: taskbar window is not hosted by explorer.exe.");
         return false;
     }
     wchar_t executablePath[MAX_PATH]{};
