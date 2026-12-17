@@ -1,6 +1,6 @@
 #include <windows.h>
-#include <rpc.h>
-#include <rpcndr.h>
+#include <ole2.h>
+#include <oleauto.h>
 #include <shellapi.h>
 #include <UIAutomation.h>
 #include <cmath>
