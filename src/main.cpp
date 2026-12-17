@@ -159,11 +159,11 @@ Mode ChooseAutoContrastMode(double luminance) {
 void UpdateAutoContrastMode(double luminance) {
     if (luminance < 0.0) return;
 
-    // Wider hysteresis plus three consecutive 10 ms samples rejects brief
-    // compositor/animation excursions without adding a long fixed debounce.
-    constexpr double kSwitchToBlackLuminance = 0.48;
-    constexpr double kSwitchToWhiteLuminance = 0.32;
-    constexpr unsigned int kRequiredStableSamples = 3;
+    // Balanced response: moderate hysteresis and two consecutive 10 ms
+    // samples. This keeps transitions quick while filtering single-frame noise.
+    constexpr double kSwitchToBlackLuminance = 0.46;
+    constexpr double kSwitchToWhiteLuminance = 0.34;
+    constexpr unsigned int kRequiredStableSamples = 2;
     static Mode pendingMode = Mode::Auto;
     static unsigned int pendingSamples = 0;
 
