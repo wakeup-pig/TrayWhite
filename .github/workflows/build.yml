@@ -36,6 +36,7 @@ jobs:
             ${{ runner.temp }}/taskbar-module-symbols.txt
             ${{ runner.temp }}/taskbar-pretty-module-symbols.txt
             ${{ runner.temp }}/taskbar-externals.txt
+            src/taskbar_symbols.generated.h
           if-no-files-found: ignore
 
       - name: Build
@@ -45,5 +46,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TrayWhite-windows-x64-prototype
-          path: build/Release/TrayWhite.exe
+          path: |
+            build/Release/TrayWhite.exe
+            build/Release/TrayWhiteExplorerAdapter.dll
           if-no-files-found: error
