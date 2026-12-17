@@ -7,12 +7,12 @@
 
 - Creates a small Win32 tray application with an Auto / White / Black menu.
 - Registers the executable in the current user's Run key when it starts.
-- Samples one pixel near the bottom-right of the primary monitor and records luminance diagnostics.
+- Samples a 5-by-3 grid across the primary taskbar surface, estimates background luminance with the median, and applies hysteresis to log an Auto contrast target. This is a detector prototype only; it is not connected to native tray styling.
 - Can inspect the native taskbar window through Microsoft UI Automation.
 - Logs Windows version/build, primary and secondary taskbar window classes, HWNDs, PIDs, window bounds, monitor bounds, and child HWND information.
-- Enumerates Explorer's loaded taskbar-related modules (module names and paths) for primary and secondary taskbars to aid version-aware integration research.
+- Enumerates Explorer's loaded taskbar-related modules (module names and paths) for primary and secondary taskbars. For `taskbar.dll`, it also records the file version and CodeView PDB GUID/age so build-specific private-symbol availability can be checked.
 - Logs UI Automation control type, process ID, control/content flags, class name, automation ID, framework ID, accessible name, and bounding rectangle for up to 500 primary-taskbar descendants, and inspects UI Automation descendants of each secondary taskbar (up to 300 per secondary taskbar).
-- Opens the diagnostic log after the inspection.
+- Writes timestamped logs with a 1 MB rotation limit, and opens the diagnostic log after inspection.
 - Re-registers its own notification-area icon after Explorer broadcasts `TaskbarCreated` following a shell restart.
 
 The UI Automation inspection starts from the actual `Shell_TrayWnd` HWND using `IUIAutomation::ElementFromHandle`, rather than searching the desktop automation tree for a matching AutomationId.
@@ -35,14 +35,14 @@ The GitHub Actions workflow builds a Windows x64 executable using the hosted Win
    `%LOCALAPPDATA%\TrayWhite\traywhite.log`
 5. The log opens automatically when the inspection completes.
 
-The diagnostic is read-only. It does not inject code into Explorer, modify XAML styles, or change native tray colors.
+The diagnostic is read-only. It does not inject code into Explorer, modify XAML styles, or change native tray colors. The taskbar.dll PDB identity is included because the XAML integration approach used by current Windows 11 taskbar mods depends on build-matched private symbols; a missing or mismatched PDB must cause a safe refusal to apply styles.
 
 ## Not implemented
 
 - Native XAML foreground/color modification for clock, date, network, volume, and battery.
 - Automatic light/dark taskbar background classification suitable for production.
-- Correct behavior across fullscreen applications, multiple monitors, and dynamic wallpaper/transparency changes.
-- Explorer restart detection and reinitialization of the app's own notification-area icon (implemented; native recoloring reinitialization is not implemented).
+- Production-grade Auto classification across fullscreen applications, multiple monitors, and dynamic wallpaper/transparency changes. The current sampler only inspects the primary taskbar and only reports a proposed contrast mode.
+- Reinitialization of native tray recoloring after Explorer restarts (the app re-registers only its own notification-area icon).
 - Reliable restoration of native XAML values on exit.
 - Compatibility validation on Windows 11 26H2 build 26300.10251 with TranslucentTB.
 
