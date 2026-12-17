@@ -103,7 +103,61 @@ BOOL CALLBACK LogTaskbarChildWindow(HWND hwnd, LPARAM parameter) {
     return TRUE;
 }
 
+struct MonitorLogContext { int count = 0; };
+
+BOOL CALLBACK LogTaskbarWindows(HWND hwnd, LPARAM parameter) {
+    auto* context = reinterpret_cast<MonitorLogContext*>(parameter);
+    if (!context || context->count >= 16) return FALSE;
+    wchar_t className[256]{};
+    GetClassNameW(hwnd, className, ARRAYSIZE(className));
+    if (wcscmp(className, L"Shell_TrayWnd") != 0 &&
+        wcscmp(className, L"Shell_SecondaryTrayWnd") != 0) return TRUE;
+    ++context->count;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    RECT rect{};
+    GetWindowRect(hwnd, &rect);
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(monitor, &mi);
+    std::wstringstream line;
+    line << L"TaskbarWindow[" << context->count << L"] class=\"" << className
+         << L"\" hwnd=" << hwnd << L" pid=" << pid
+         << L" rect=(" << rect.left << L"," << rect.top << L","
+         << rect.right << L"," << rect.bottom << L") monitor=(
+         << mi.rcMonitor.left << L"," << mi.rcMonitor.top << L","
+         << mi.rcMonitor.right << L"," << mi.rcMonitor.bottom << L")";
+    Log(line.str());
+    return TRUE;
+}
+
+void LogSystemEnvironment() {
+    using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(
+        GetProcAddress(ntdll, "RtlGetVersion"));
+    if (rtlGetVersion) {
+        RTL_OSVERSIONINFOW version{};
+        version.dwOSVersionInfoSize = sizeof(version);
+        if (rtlGetVersion(&version) == 0) {
+            wchar_t line[160]{};
+            swprintf_s(line, L"Windows version: %lu.%lu build %lu",
+                       version.dwMajorVersion, version.dwMinorVersion,
+                       version.dwBuildNumber);
+            Log(line);
+        }
+    }
+    MonitorLogContext context{};
+    EnumWindows(LogTaskbarWindows, reinterpret_cast<LPARAM>(&context));
+    wchar_t summary[80]{};
+    swprintf_s(summary, L"Taskbar windows found: %d", context.count);
+    Log(summary);
+}
+
 void InspectTaskbarUi() {
+    Log(L"===== System environment begin =====");
+    LogSystemEnvironment();
+    Log(L"===== System environment end =====");
     HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool uninitialize = SUCCEEDED(init);
     IUIAutomation* automation = nullptr;
