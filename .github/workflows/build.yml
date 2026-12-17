@@ -22,6 +22,18 @@ jobs:
         continue-on-error: true
         run: ./tools/check_taskbar_symbols.ps1
 
+      - name: Upload Taskbar symbol inspection report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrayWhite-taskbar-symbol-report
+          path: |
+            ${{ runner.temp }}/taskbar-globals.txt
+            ${{ runner.temp }}/taskbar-types.txt
+            ${{ runner.temp }}/taskbar-publics.txt
+            ${{ runner.temp }}/taskbar-pretty.txt
+          if-no-files-found: ignore
+
       - name: Build
         run: cmake --build build --config Release
 
