@@ -191,7 +191,7 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
         // render is in flight. Never replace a newer source with a stale frame.
         const auto liveSource = image.Source();
         if (liveSource &&
-            winrt::get_abi(liveSource) != winrt::get_abi(originalSource)) {
+            winrt::get_unknown(liveSource) != winrt::get_unknown(originalSource)) {
             ImageSource refreshedSource{ nullptr };
             bool restart = false;
             {
@@ -217,16 +217,17 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
 
         const uint32_t width = rendered.PixelWidth();
         const uint32_t height = rendered.PixelHeight();
-        if (width == 0 || height == 0 || pixelsBuffer.Length() < width * height * 4) {
+        const size_t pixelBytes = static_cast<size_t>(width) * height * 4;
+        if (width == 0 || height == 0 || pixelsBuffer.Length() < pixelBytes) {
             throw winrt::hresult_error(E_FAIL, L"Rendered tray image returned an empty pixel buffer.");
         }
 
-        std::vector<uint8_t> bgra(pixelsBuffer.Length());
+        std::vector<uint8_t> bgra(pixelBytes);
         auto reader = DataReader::FromBuffer(pixelsBuffer);
         reader.ReadBytes(bgra);
         std::vector<uint8_t> alpha;
         alpha.reserve(static_cast<size_t>(width) * height);
-        for (size_t i = 3; i < bgra.size(); i += 4) alpha.push_back(bgra[i]);
+        for (size_t i = 3; i < pixelBytes; i += 4) alpha.push_back(bgra[i]);
 
         WriteableBitmap tinted(static_cast<int32_t>(width), static_cast<int32_t>(height));
         int desiredMode = 0;
@@ -306,7 +307,7 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
         if (found != g_targetImageStates.end() && found->second.bitmap) {
             const auto currentSource = image.Source();
             if (currentSource &&
-                winrt::get_abi(currentSource) != winrt::get_abi(found->second.bitmap)) {
+                winrt::get_unknown(currentSource) != winrt::get_unknown(found->second.bitmap)) {
                 // The owning tray app replaced its HICON/image source. Treat
                 // that new source as the new original before rebuilding tint.
                 found->second.original = currentSource;
