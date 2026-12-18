@@ -106,6 +106,7 @@ struct TrayIconTargetRects {
     DWORD flags = 0;
     RECT earTrumpet{};
     RECT weChat{};
+    RECT overflowChevron{};
 };
 constexpr wchar_t kTrayIconTargetsMappingName[] = L"Local\\TrayWhite.IconTargets.v1";
 
@@ -147,6 +148,13 @@ struct TargetImageState {
 std::map<std::pair<HWND, int>, TargetImageState> g_targetImageStates;
 std::mutex g_targetImageStatesMutex;
 
+struct TargetIconState {
+    winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement> icon;
+    Brush original{ nullptr };
+};
+std::map<HWND, TargetIconState> g_overflowIconStates;
+std::mutex g_overflowIconStatesMutex;
+
 void WriteTintedPixels(const WriteableBitmap& bitmap,
                        const std::vector<uint8_t>& alpha, int mode) {
     if (!bitmap || alpha.empty()) return;
@@ -163,6 +171,8 @@ void WriteTintedPixels(const WriteableBitmap& bitmap,
         destination[i * 4 + 2] = value;
         destination[i * 4 + 3] = alpha[i];
     }
+    // Publish direct PixelBuffer writes to the XAML compositor.
+    bitmap.Invalidate();
 }
 
 bool IsSameImage(const winrt::weak_ref<Image>& weak, const Image& image) {
@@ -398,6 +408,47 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
             Log(L"Tray image recoloring skipped because the Explorer adapter could not be pinned safely.");
         }
     }
+}
+
+void ApplyTargetOverflowIcon(HWND taskbarWindow,
+    const winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement>& candidate,
+    int mode) {
+    auto icon = candidate.get();
+    if (!icon) return;
+    std::lock_guard<std::mutex> lock(g_overflowIconStatesMutex);
+    auto found = g_overflowIconStates.find(taskbarWindow);
+    if (found != g_overflowIconStates.end()) {
+        auto previous = found->second.icon.get();
+        if (!previous || winrt::get_abi(previous) != winrt::get_abi(icon)) {
+            if (previous && found->second.original) {
+                try { previous.Foreground(found->second.original); } catch (...) {}
+            }
+            g_overflowIconStates.erase(found);
+            found = g_overflowIconStates.end();
+        }
+    }
+    if (mode == 0) {
+        if (found != g_overflowIconStates.end()) {
+            if (found->second.original) icon.Foreground(found->second.original);
+            g_overflowIconStates.erase(found);
+            Log(L"Hidden-icons chevron original foreground restored.");
+        }
+        return;
+    }
+    if (found == g_overflowIconStates.end()) {
+        TargetIconState state;
+        state.icon = candidate;
+        state.original = icon.Foreground();
+        found = g_overflowIconStates.emplace(taskbarWindow, std::move(state)).first;
+    }
+    const auto color = mode == 1
+        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+    auto brush = icon.Foreground().try_as<SolidColorBrush>();
+    if (!brush || brush.Color().R != color.R || brush.Color().G != color.G || brush.Color().B != color.B)
+        icon.Foreground(SolidColorBrush(color));
+    Log(mode == 1 ? L"Hidden-icons chevron foreground set to white."
+                  : L"Hidden-icons chevron foreground set to black.");
 }
 
 bool ApplyCachedTargetTrayImages(HWND taskbarWindow, int mode, DWORD targetFlags) {
@@ -957,8 +1008,10 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                           const TrayIconTargetRects& targetRects,
                           winrt::weak_ref<Image>& earTrumpetCandidate,
                           winrt::weak_ref<Image>& weChatCandidate,
+                          winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement>& overflowCandidate,
                           double& earTrumpetBestDistance,
-                          double& weChatBestDistance) {
+                          double& weChatBestDistance,
+                          double& overflowBestDistance) {
     // Bound traversal independently from the number of native text glyphs.
     // Otherwise 24 early AdaptiveTextBlocks can hide later third-party Images.
     if (depth > 28 || nodesVisited >= 4096) return;
@@ -985,6 +1038,41 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                     Log(diagnostic.str());
                 }
                 return;
+            }
+
+            auto iconElement = framework.try_as<winrt::Windows::UI::Xaml::Controls::IconElement>();
+            if (iconElement && (targetRects.flags & 4)) {
+                try {
+                    const auto xamlRoot = rootContent.XamlRoot();
+                    const double scale = xamlRoot ? xamlRoot.RasterizationScale() : 1.0;
+                    const auto transform = element.TransformToVisual(rootContent);
+                    const auto point = transform.TransformPoint(winrt::Windows::Foundation::Point{ 0.0f, 0.0f });
+                    RECT taskbarRect{};
+                    if (GetWindowRect(taskbarWindow, &taskbarRect)) {
+                        const RECT iconRect{
+                            static_cast<LONG>(std::lround(taskbarRect.left + point.X * scale)),
+                            static_cast<LONG>(std::lround(taskbarRect.top + point.Y * scale)),
+                            static_cast<LONG>(std::lround(taskbarRect.left + (point.X + framework.ActualWidth()) * scale)),
+                            static_cast<LONG>(std::lround(taskbarRect.top + (point.Y + framework.ActualHeight()) * scale)) };
+                        if (ImageCenterInsideTarget(iconRect, targetRects.overflowChevron)) {
+                            const double ix = (static_cast<double>(iconRect.left) + iconRect.right) * 0.5;
+                            const double iy = (static_cast<double>(iconRect.top) + iconRect.bottom) * 0.5;
+                            const double tx = (static_cast<double>(targetRects.overflowChevron.left) + targetRects.overflowChevron.right) * 0.5;
+                            const double ty = (static_cast<double>(targetRects.overflowChevron.top) + targetRects.overflowChevron.bottom) * 0.5;
+                            const double dx = ix - tx, dy = iy - ty;
+                            const double distance = dx * dx + dy * dy;
+                            if (distance < overflowBestDistance) {
+                                overflowBestDistance = distance;
+                                overflowCandidate = winrt::make_weak(iconElement);
+                                std::wstringstream match;
+                                match << L"Selected hidden-icons chevron IconElement class=\""
+                                      << winrt::get_class_name(iconElement).c_str()
+                                      << L"\" centerDistanceSquared=" << distance;
+                                Log(match.str());
+                            }
+                        }
+                    }
+                } catch (...) { Log(L"Hidden-icons chevron candidate geometry failed."); }
             }
 
             // Third-party tray icons may live below app-specific containers
@@ -1081,8 +1169,9 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                                              depth + 1, include, glyphs,
                                              imageCandidatesLogged, nodesVisited,
                                              targetRects, earTrumpetCandidate,
-                                             weChatCandidate, earTrumpetBestDistance,
-                                             weChatBestDistance);
+                                             weChatCandidate, overflowCandidate,
+                                             earTrumpetBestDistance, weChatBestDistance,
+                                             overflowBestDistance);
         }
     } catch (...) {
         // Best-effort discovery; never interrupt clock coloring.
@@ -1162,7 +1251,9 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
     const bool glyphsCached = ApplyCachedTrayGlyphs(taskbarWindow, mode, cachedChanged);
     const bool targetImagesCached = ApplyCachedTargetTrayImages(
         taskbarWindow, mode, targetRects.flags);
-    if (clockCached && glyphsCached && targetImagesCached) return;
+    // The overflow flyout can recreate its icon element when opened/closed.
+    // If UIA exposes its button, force a fresh visual-tree lookup.
+    if (clockCached && glyphsCached && targetImagesCached && !(targetRects.flags & 4)) return;
     if (!traywhite::symbols::kAvailable) {
         Log(L"Probe refused: no build-matched symbol table was generated.");
         return;
@@ -1252,12 +1343,15 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
         int nodesVisited = 0;
         winrt::weak_ref<Image> earTrumpetCandidate;
         winrt::weak_ref<Image> weChatCandidate;
+        winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement> overflowCandidate;
         double earTrumpetBestDistance = (std::numeric_limits<double>::max)();
         double weChatBestDistance = (std::numeric_limits<double>::max)();
+        double overflowBestDistance = (std::numeric_limits<double>::max)();
         CollectTaskbarGlyphs(content, content, taskbarWindow, 0, false,
                              refreshedGlyphs, imageCandidatesLogged, nodesVisited,
                              targetRects, earTrumpetCandidate, weChatCandidate,
-                             earTrumpetBestDistance, weChatBestDistance);
+                             overflowCandidate, earTrumpetBestDistance, weChatBestDistance,
+                             overflowBestDistance);
         if (targetRects.flags & 1) {
             if (!earTrumpetCandidate.get()) {
                 std::wstringstream line;
@@ -1267,6 +1361,11 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
                 Log(line.str());
             }
             ApplyTargetTrayImage(taskbarWindow, 1, earTrumpetCandidate, mode);
+        }
+        if (targetRects.flags & 4) {
+            if (!overflowCandidate.get())
+                Log(L"Hidden-icons chevron target found by UIA but no matching XAML IconElement was found.");
+            ApplyTargetOverflowIcon(taskbarWindow, overflowCandidate, mode);
         }
         if (targetRects.flags & 2) {
             if (!weChatCandidate.get()) {
@@ -1323,7 +1422,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     if (code >= 0 && lParam) {
         const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
         static const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
+        static volatile LONG lastRequestedMode = 2;
+        static ULONGLONG lastInteractionProbe = 0;
         if (probeMessage && call->message == probeMessage) {
+            InterlockedExchange(&lastRequestedMode, static_cast<LONG>(call->wParam));
             DWORD processId = 0;
             GetWindowThreadProcessId(call->hwnd, &processId);
             if (processId == GetCurrentProcessId()) {
@@ -1331,8 +1433,22 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                 GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
                 const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
                 const TrayIconTargetRects targetRects = ReadTrayIconTargetRects();
-                ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam),
-                             targetRects);
+                ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam), targetRects);
+            }
+        } else if (probeMessage &&
+                   (call->message == WM_LBUTTONUP || call->message == WM_POINTERUP || call->message == WM_KEYUP)) {
+            const ULONGLONG now = GetTickCount64();
+            if (now - lastInteractionProbe >= 80) {
+                HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
+                HWND secondary = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr);
+                const DWORD thread = GetWindowThreadProcessId(call->hwnd, nullptr);
+                HWND root = primary && GetWindowThreadProcessId(primary, nullptr) == thread ? primary :
+                    (secondary && GetWindowThreadProcessId(secondary, nullptr) == thread ? secondary : nullptr);
+                if (root) {
+                    lastInteractionProbe = now;
+                    PostMessageW(root, probeMessage,
+                        static_cast<WPARAM>(InterlockedCompareExchange(&lastRequestedMode, 0, 0)), 0);
+                }
             }
         }
     }

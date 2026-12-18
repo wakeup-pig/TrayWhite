@@ -725,6 +725,7 @@ struct TrayIconTargetRects {
     DWORD flags = 0;
     RECT earTrumpet{};
     RECT weChat{};
+    RECT overflowChevron{};
 };
 constexpr wchar_t kTrayIconTargetsMappingName[] = L"Local\\TrayWhite.IconTargets.v1";
 
@@ -777,8 +778,17 @@ TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
                 targets.weChat = rect;
                 targets.flags |= 2;
             }
+            if (validRect && !(targets.flags & 4) &&
+                (name.find(L"show hidden icons") != std::wstring::npos ||
+                 name.find(L"hidden icons") != std::wstring::npos ||
+                 name.find(L"\x663E\x793A\x9690\x85CF\x7684\x56FE\x6807") != std::wstring::npos ||
+                 name.find(L"\x9690\x85CF\x7684\x56FE\x6807") != std::wstring::npos ||
+                 name.find(L"\x96A0\x308C\x3066\x3044\x308B") != std::wstring::npos)) {
+                targets.overflowChevron = rect;
+                targets.flags |= 4;
+            }
             element->Release();
-            if ((targets.flags & 3) == 3) break;
+            if ((targets.flags & 7) == 7) break;
         }
     }
 
@@ -805,6 +815,15 @@ TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
         Log(line.str());
     } else {
         Log(L"UIA did not expose a WeChat input tray icon name; image recoloring remains disabled for it.");
+    }
+    if (targets.flags & 4) {
+        std::wstringstream line;
+        line << L"UIA matched hidden-icons chevron rect=("
+             << targets.overflowChevron.left << L"," << targets.overflowChevron.top << L","
+             << targets.overflowChevron.right << L"," << targets.overflowChevron.bottom << L")";
+        Log(line.str());
+    } else {
+        Log(L"UIA did not expose the hidden-icons chevron by accessible name.");
     }
     return targets;
 }
