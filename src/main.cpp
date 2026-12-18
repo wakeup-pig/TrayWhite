@@ -980,11 +980,12 @@ void Paint(HWND hwnd) {
     GetClientRect(hwnd, &r);
     SetBkMode(dc, TRANSPARENT);
     const std::wstring message =
-        L"TrayWhite - experimental native clock text coloring\r\n\r\n"
+        L"TrayWhite - experimental taskbar color adaptation\r\n\r\n"
         L"Mode: " + std::wstring(ModeName()) + L"\r\n"
         L"Startup registration: enabled by default\r\n\r\n"
-        L"Experimental: native time/date text recoloring is implemented; system glyphs are not yet supported.\r\n"
-        L"White / Black / Auto modes are applied to the native clock text.\r\n\r\n"
+        L"Targets: native clock/date text, exposed monochrome glyphs, and UIA-matched EarTrumpet / WeChat input images.\r\n"
+        L"Image recoloring is experimental and only runs when the tray button name and XAML image bounds match.\r\n"
+        L"Unmatched third-party icons are left untouched. Wi-Fi / volume / battery support is not yet validated.\r\n\r\n"
         L"Right-click the tray icon to open the menu.\r\n"
         L"Log folder: " + DataDir();
     DrawTextW(dc, message.c_str(), -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK);

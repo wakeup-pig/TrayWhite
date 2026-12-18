@@ -1,29 +1,33 @@
 # TrayWhite — Windows x64 experimental prototype
 
-> **Status: experimental native clock/date text recoloring. Not a finished tray recoloring utility.**
+> **Status: experimental clock/date and selected tray-image recoloring. Not yet a finished tray recoloring utility.**
 >
-> The current prototype attempts to recolor the native Windows 11 clock and date text through an Explorer-hosted XAML adapter. It does not yet recolor the native network, volume, or battery glyphs. Compilation success is not proof of runtime compatibility; validate on a test machine before relying on it.
+> The current prototype adapts native Windows 11 clock/date text and attempts to recolor only specifically identified image-backed tray icons. CI compilation does not prove that Explorer's XAML runtime will accept every operation; validate on the target Windows build before relying on it.
 
 ## Current prototype behavior
 
 - Creates a small Win32 notification-area application with Auto / White / Black modes.
 - Registers the executable in the current user's Run key when it starts.
-- In Auto mode, samples a 5-by-3 grid over the primary taskbar surface, estimates median background luminance, and uses hysteresis to select white or black clock/date text. This is an experimental detector and has not been validated for all fullscreen, multi-monitor, wallpaper, or transparency conditions.
-- Attempts to change only the native clock/date XAML TextBlocks named `TimeInnerTextBlock` and `DateInnerTextBlock`.
-- Saves the original Foreground brushes and attempts to restore them when the application exits.
+- In Auto mode, samples a 5-by-3 grid over the primary taskbar surface, estimates median background luminance, and uses hysteresis to select white or black clock/date text. This remains experimental across fullscreen, multi-monitor, wallpaper, and transparency conditions.
+- Attempts to change the native clock/date XAML TextBlocks named `TimeInnerTextBlock` and `DateInnerTextBlock`.
+- Attempts to recolor native monochrome tray glyphs exposed as `SystemTray.AdaptiveTextBlock`.
+- Identifies EarTrumpet and WeChat input-method tray buttons by their UI Automation accessible names, then matches their screen rectangles to the corresponding XAML `Image` controls. Only an exact rectangle match is eligible for image recoloring.
+- For a matched image, renders the XAML image to a bitmap, preserves its alpha mask, and creates a black or white `WriteableBitmap`. The existing `Image` control is retained, so its parent tray button and click target are not replaced.
+- Unmatched third-party icons, including the microphone icon, are not intentionally modified.
+- Saves original clock/date brushes and image sources so the application can attempt to restore them on exit.
 - Uses a thread-specific Explorer `WH_CALLWNDPROC` hook and a separate `TrayWhiteExplorerAdapter.dll` to perform XAML operations on the taskbar UI thread.
-- Reinitializes the adapter hooks after Explorer broadcasts `TaskbarCreated`.
+- Reinitializes adapter hooks after Explorer broadcasts `TaskbarCreated`.
 - Samples contrast frequently but throttles Explorer color commands to mode changes or a low-frequency recovery refresh.
-- Provides UI Automation and XAML diagnostics, including taskbar window/module information and build-specific taskbar PDB identity checks.
 - Writes timestamped logs to `%LOCALAPPDATA%\\TrayWhite\\traywhite.log`.
 
 ## Not implemented or not yet validated
 
-- Native network/Wi-Fi, volume, and battery glyph recoloring.
-- Preservation of all native system-tray interactions and visual states after recoloring.
+- Runtime success of EarTrumpet and WeChat image recoloring on the target machine. WeChat matching depends on its UI Automation name being exposed by Windows.
+- Native Wi-Fi/network, volume, and battery icon recoloring. These are not claimed as complete.
+- Preservation of all third-party tray icon update states and click/hover behavior after image-source replacement.
 - Reliable Auto classification across fullscreen applications, multiple monitors, dynamic wallpapers, and all TranslucentTB configurations.
 - Runtime compatibility and stability on Windows 11 26H2 build 26300.10251 with TranslucentTB.
-- Explorer restart and application-exit restoration under real-world repeated use.
+- Explorer restart and application-exit restoration under repeated real-world use.
 - A single-file EXE distribution. The EXE and `TrayWhiteExplorerAdapter.dll` must remain together in the same directory.
 
 ## Build
@@ -38,16 +42,15 @@ GitHub Actions builds Windows x64 binaries using a hosted Windows runner, CMake,
 
 ## Runtime test guidance
 
-1. Start TrayWhite and verify its notification-area icon appears.
-2. Right-click the icon and test **White** and **Black** separately. Confirm only the native time/date text changes.
-3. Test **Auto** on both dark and light taskbar backgrounds, including fullscreen transitions.
-4. Confirm network, volume, battery, and third-party tray icons remain usable and visually unchanged.
-5. Exit TrayWhite and verify the original clock/date colors return.
-6. Restart Explorer and verify TrayWhite reinitializes without destabilizing the taskbar.
-7. Inspect `%LOCALAPPDATA%\\TrayWhite\\traywhite.log` for adapter errors and target-element counts.
-
-The current adapter targets only the two named clock/date TextBlocks. It must not be described as modifying the native Wi-Fi/network, volume, or battery icons.
+1. Test **White** and **Black** separately and confirm that the native time/date text changes immediately.
+2. Check whether EarTrumpet and WeChat input-method icons change to the matching black/white color.
+3. Click EarTrumpet and the WeChat input icon to confirm their original tray interactions still work.
+4. Confirm unrelated icons remain unchanged, especially the microphone icon.
+5. Switch modes repeatedly, and verify that an EarTrumpet volume/icon refresh does not leave a stale or blank image.
+6. Exit TrayWhite and verify that original clock/date colors and image sources return.
+7. Restart Explorer and verify TrayWhite reinitializes without destabilizing the taskbar.
+8. Inspect `%LOCALAPPDATA%\\TrayWhite\\traywhite.log` for UIA target matches, XAML image matches, and render/recolor errors.
 
 ## Engineering safety
 
-The Windows taskbar is hosted by Explorer and contains XAML elements. This prototype uses undocumented, build-sensitive integration points isolated in the adapter. The adapter must refuse unsupported symbol/layout conditions rather than attempting unsafe writes. Do not treat a successful CI build as evidence of runtime correctness, and do not use the prototype as a production utility until it has passed the target-machine tests above.
+The Windows taskbar is hosted by Explorer and contains XAML elements. This prototype uses undocumented, build-sensitive integration points isolated in the adapter. The adapter only recolors image-backed tray icons when UI Automation names and XAML image bounds match; it must not guess from icon enumeration order or recolor unidentified images. Do not treat a successful CI build as evidence of runtime correctness, and do not use the prototype as a production utility until it has passed the target-machine tests above.
