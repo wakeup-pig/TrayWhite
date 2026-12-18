@@ -606,8 +606,11 @@ std::wstring DescribeElementPath(UIElement element) {
 
 void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystemGlyphArea,
                           std::vector<winrt::weak_ref<TextBlock>>& glyphs,
-                          int& imageCandidatesLogged) {
-    if (depth > 28 || glyphs.size() >= 24) return;
+                          int& imageCandidatesLogged, int& nodesVisited) {
+    // Bound traversal independently from the number of native text glyphs.
+    // Otherwise 24 early AdaptiveTextBlocks can hide later third-party Images.
+    if (depth > 28 || nodesVisited >= 4096) return;
+    ++nodesVisited;
     try {
         auto framework = element.try_as<FrameworkElement>();
         bool include = insideSystemGlyphArea;
@@ -621,7 +624,7 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
             if (include && className == L"SystemTray.AdaptiveTextBlock") {
                 auto text = framework.try_as<TextBlock>();
                 if (text) {
-                    glyphs.push_back(winrt::make_weak(text));
+                    if (glyphs.size() < 24) glyphs.push_back(winrt::make_weak(text));
                     std::wstringstream diagnostic;
                     diagnostic << L"Adaptive glyph candidate: name=\"" << name.c_str()
                                << L"\" text=\"" << OneLineText(text.Text().c_str())
@@ -657,9 +660,10 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
         }
 
         const int count = VisualTreeHelper::GetChildrenCount(element);
-        for (int i = 0; i < count && glyphs.size() < 24; ++i) {
+        for (int i = 0; i < count && nodesVisited < 4096; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
-            if (child) CollectTaskbarGlyphs(child, depth + 1, include, glyphs, imageCandidatesLogged);
+            if (child) CollectTaskbarGlyphs(child, depth + 1, include, glyphs,
+                                             imageCandidatesLogged, nodesVisited);
         }
     } catch (...) {
         // Best-effort discovery; never interrupt clock coloring.
@@ -823,7 +827,16 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         ApplyNamedClockText(content, 0, changed, mode, refreshedCache);
         std::vector<winrt::weak_ref<TextBlock>> refreshedGlyphs;
         int imageCandidatesLogged = 0;
-        CollectTaskbarGlyphs(content, 0, false, refreshedGlyphs, imageCandidatesLogged);
+        int nodesVisited = 0;
+        CollectTaskbarGlyphs(content, 0, false, refreshedGlyphs,
+                             imageCandidatesLogged, nodesVisited);
+        {
+            std::wstringstream diagnostic;
+            diagnostic << L"Taskbar visual-tree scan complete: nodes=" << nodesVisited
+                       << L" adaptiveGlyphs=" << refreshedGlyphs.size()
+                       << L" imageCandidates=" << imageCandidatesLogged;
+            Log(diagnostic.str());
+        }
         if (imageCandidatesLogged == 0)
             Log(L"No compact Image controls found under taskbar XAML root.");
         {
