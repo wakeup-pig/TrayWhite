@@ -37,6 +37,7 @@ Mode g_lastAppliedMode = Mode::Auto;
 volatile LONG g_autoContrastModeValue = 1;
 HANDLE g_samplerStopEvent = nullptr;
 HANDLE g_samplerThread = nullptr;
+HANDLE g_samplerTimer = nullptr;
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
 
@@ -212,14 +213,31 @@ Mode AutoContrastModeSnapshot() {
 }
 
 DWORD WINAPI ContrastSamplerThread(void*) {
-    while (WaitForSingleObject(g_samplerStopEvent, 10) == WAIT_TIMEOUT) {
-        const double value = SampleTaskbarLuma();
-        if (value < 0.0) continue;
-        const Mode previous = AutoContrastModeSnapshot();
-        UpdateAutoContrastMode(value);
-        const Mode current = AutoContrastModeSnapshot();
-        if (current != previous && g_hwnd) {
-            PostMessageW(g_hwnd, WM_AUTO_MODE_CHANGED, static_cast<WPARAM>(current), 0);
+    if (g_samplerTimer) {
+        HANDLE waits[] = { g_samplerStopEvent, g_samplerTimer };
+        for (;;) {
+            const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (wait == WAIT_OBJECT_0) break;
+            if (wait != WAIT_OBJECT_0 + 1) continue;
+            const double value = SampleTaskbarLuma();
+            if (value < 0.0) continue;
+            const Mode previous = AutoContrastModeSnapshot();
+            UpdateAutoContrastMode(value);
+            const Mode current = AutoContrastModeSnapshot();
+            if (current != previous && g_hwnd) {
+                PostMessageW(g_hwnd, WM_AUTO_MODE_CHANGED, static_cast<WPARAM>(current), 0);
+            }
+        }
+    } else {
+        while (WaitForSingleObject(g_samplerStopEvent, 10) == WAIT_TIMEOUT) {
+            const double value = SampleTaskbarLuma();
+            if (value < 0.0) continue;
+            const Mode previous = AutoContrastModeSnapshot();
+            UpdateAutoContrastMode(value);
+            const Mode current = AutoContrastModeSnapshot();
+            if (current != previous && g_hwnd) {
+                PostMessageW(g_hwnd, WM_AUTO_MODE_CHANGED, static_cast<WPARAM>(current), 0);
+            }
         }
     }
     return 0;
@@ -231,9 +249,28 @@ void StartContrastSampler() {
         Log(L"Contrast sampler event creation failed; automatic contrast sampling is unavailable.");
         return;
     }
+    // Prefer a high-resolution waitable timer for a true 10 ms sampling
+    // cadence without changing the system-wide timer resolution.
+    // Fall back to the event timeout on older Windows builds.
+    g_samplerTimer = CreateWaitableTimerExW(
+        nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+        TIMER_ALL_ACCESS);
+    if (!g_samplerTimer) g_samplerTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    if (g_samplerTimer) {
+        LARGE_INTEGER dueTime{};
+        dueTime.QuadPart = -100000; // first tick after 10 ms
+        if (!SetWaitableTimer(g_samplerTimer, &dueTime, 10, nullptr, nullptr, FALSE)) {
+            CloseHandle(g_samplerTimer);
+            g_samplerTimer = nullptr;
+        }
+    }
     g_samplerThread = CreateThread(nullptr, 0, ContrastSamplerThread, nullptr, 0, nullptr);
     if (!g_samplerThread) {
         Log(L"Contrast sampler thread creation failed; automatic contrast sampling is unavailable.");
+        if (g_samplerTimer) {
+            CloseHandle(g_samplerTimer);
+            g_samplerTimer = nullptr;
+        }
         CloseHandle(g_samplerStopEvent);
         g_samplerStopEvent = nullptr;
     }
@@ -245,6 +282,10 @@ void StopContrastSampler() {
         WaitForSingleObject(g_samplerThread, INFINITE);
         CloseHandle(g_samplerThread);
         g_samplerThread = nullptr;
+    }
+    if (g_samplerTimer) {
+        CloseHandle(g_samplerTimer);
+        g_samplerTimer = nullptr;
     }
     if (g_samplerStopEvent) {
         CloseHandle(g_samplerStopEvent);
