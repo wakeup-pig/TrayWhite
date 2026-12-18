@@ -591,6 +591,19 @@ bool ApplyCachedClockText(HWND taskbarWindow, int mode, int& changed) {
 // Collect the actual glyph TextBlocks, not their parent ContentControl.
 // Windows uses AdaptiveTextBlock for monochrome system-tray glyphs. Applying
 // the same color animation as the clock keeps both transitions in lockstep.
+std::wstring DescribeElementPath(UIElement element) {
+    std::wstring path;
+    for (int depth = 0; element && depth < 8; ++depth) {
+        auto framework = element.try_as<FrameworkElement>();
+        const auto className = winrt::get_class_name(element);
+        if (!path.empty()) path = L" <- " + path;
+        path = className + (framework && !framework.Name().empty()
+            ? L"[" + std::wstring(framework.Name()) + L"]" : L"") + path;
+        element = VisualTreeHelper::GetParent(element).try_as<UIElement>();
+    }
+    return path;
+}
+
 void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystemGlyphArea,
                           std::vector<winrt::weak_ref<TextBlock>>& glyphs) {
     if (depth > 28 || glyphs.size() >= 24) return;
@@ -626,7 +639,8 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
                 auto image = framework.try_as<winrt::Windows::UI::Xaml::Controls::Image>();
                 if (image && image.Source()) {
                     std::wstringstream diagnostic;
-                    diagnostic << L"Image icon candidate: name=\"" << name.c_str()
+                    diagnostic << L"Image icon candidate: path=\""
+                               << DescribeElementPath(element)
                                << L"\" sourceType=\""
                                << winrt::get_class_name(image.Source()).c_str()
                                << L"\" width=" << framework.ActualWidth()
