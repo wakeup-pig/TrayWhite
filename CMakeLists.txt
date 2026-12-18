@@ -12,7 +12,7 @@ if(MSVC)
 endif()
 
 add_library(TrayWhiteExplorerAdapter SHARED src/explorer_adapter.cpp)
-target_compile_features(TrayWhiteExplorerAdapter PRIVATE cxx_std_17)
+target_compile_features(TrayWhiteExplorerAdapter PRIVATE cxx_std_20)
 target_compile_definitions(TrayWhiteExplorerAdapter PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 target_link_libraries(TrayWhiteExplorerAdapter PRIVATE ole32 oleaut32 runtimeobject windowsapp)
 if(MSVC)
