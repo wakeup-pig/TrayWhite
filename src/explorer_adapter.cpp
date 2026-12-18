@@ -654,6 +654,7 @@ bool ApplyCachedTrayGlyphs(HWND taskbarWindow, int mode, int& changed) {
         elements.push_back(element);
     }
 
+    std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
     for (const auto& element : elements) {
         if (mode == 0) {
             for (auto it = g_savedControlForegrounds.begin(); it != g_savedControlForegrounds.end();) {
@@ -783,7 +784,6 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         ApplyNamedClockText(content, 0, changed, mode, refreshedCache);
         std::vector<winrt::weak_ref<Control>> refreshedGlyphs;
         CollectTaskbarGlyphs(content, 0, false, refreshedGlyphs);
-        ApplyCachedTrayGlyphs(taskbarWindow, mode, changed);
         {
             std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
             if (mode == 0) g_clockTextElements.erase(taskbarWindow);
@@ -794,6 +794,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
             if (mode == 0) g_trayGlyphElements.erase(taskbarWindow);
             else g_trayGlyphElements[taskbarWindow] = std::move(refreshedGlyphs);
         }
+        if (mode != 0) ApplyCachedTrayGlyphs(taskbarWindow, mode, changed);
         std::wstringstream summary;
         summary << L"Clock text elements changed/restored: " << changed << L" mode=" << mode;
         Log(summary.str());
