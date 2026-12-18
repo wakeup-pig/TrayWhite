@@ -41,13 +41,13 @@ struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nul
 struct SavedControlForeground { winrt::weak_ref<Control> element; Brush original{ nullptr }; };
 struct ActiveForegroundAnimation { winrt::weak_ref<TextBlock> element; Storyboard storyboard{ nullptr }; };
 std::vector<SavedForeground> g_savedForegrounds;
-std::vector<SavedControlForeground> g_savedControlForegrounds;
+
 std::vector<ActiveForegroundAnimation> g_activeForegroundAnimations;
 // Cache clock TextBlocks per taskbar HWND: primary and secondary taskbars can
 // belong to different XamlRoots. Weak references avoid retaining stale UI.
 std::map<HWND, std::vector<winrt::weak_ref<TextBlock>>> g_clockTextElements;
 std::mutex g_clockTextElementsMutex;
-std::map<HWND, std::vector<winrt::weak_ref<Control>>> g_trayGlyphElements;
+std::map<HWND, std::vector<winrt::weak_ref<TextBlock>>> g_trayGlyphElements;
 std::mutex g_trayGlyphElementsMutex;
 std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
@@ -588,53 +588,41 @@ bool ApplyCachedClockText(HWND taskbarWindow, int mode, int& changed) {
     return true;
 }
 
-bool HasSavedControlForeground(const Control& element) {
-    for (auto it = g_savedControlForegrounds.begin(); it != g_savedControlForegrounds.end();) {
-        auto savedElement = it->element.get();
-        if (!savedElement) {
-            it = g_savedControlForegrounds.erase(it);
-            continue;
-        }
-        if (winrt::get_abi(savedElement) == winrt::get_abi(element)) return true;
-        ++it;
-    }
-    return false;
-}
-
+// Collect the actual glyph TextBlocks, not their parent ContentControl.
+// Windows uses AdaptiveTextBlock for monochrome system-tray glyphs. Applying
+// the same color animation as the clock keeps both transitions in lockstep.
 void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystemGlyphArea,
-                          std::vector<winrt::weak_ref<Control>>& glyphs) {
-    if (depth > 28 || glyphs.size() >= 16) return;
+                          std::vector<winrt::weak_ref<TextBlock>>& glyphs) {
+    if (depth > 28 || glyphs.size() >= 24) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
         bool include = insideSystemGlyphArea;
         if (framework) {
             const auto name = framework.Name();
             const auto className = winrt::get_class_name(framework);
-            if (name == L"MainStack" || name == L"ControlCenterButton")
+            if (name == L"MainStack" || name == L"ControlCenterButton" ||
+                name == L"InputIndicator" || name == L"InputIndicatorButton")
                 include = true;
 
-            // Only target Windows' monochrome glyph content in the battery
-            // stack and network/volume control-center button. NotificationArea
-            // ImageIconContent nodes (third-party tray icons) are deliberately excluded.
-            if (include && className == L"SystemTray.TextIconContent") {
-                auto control = framework.try_as<Control>();
-                if (control) glyphs.push_back(winrt::make_weak(control));
+            if (include && className == L"SystemTray.AdaptiveTextBlock") {
+                auto text = framework.try_as<TextBlock>();
+                if (text) glyphs.push_back(winrt::make_weak(text));
                 return;
             }
         }
 
         const int count = VisualTreeHelper::GetChildrenCount(element);
-        for (int i = 0; i < count && glyphs.size() < 16; ++i) {
+        for (int i = 0; i < count && glyphs.size() < 24; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) CollectTaskbarGlyphs(child, depth + 1, include, glyphs);
         }
     } catch (...) {
-        // Keep glyph discovery best-effort; clock text must remain functional.
+        // Best-effort discovery; never interrupt clock coloring.
     }
 }
 
 bool ApplyCachedTrayGlyphs(HWND taskbarWindow, int mode, int& changed) {
-    std::vector<winrt::weak_ref<Control>> cached;
+    std::vector<winrt::weak_ref<TextBlock>> cached;
     {
         std::lock_guard<std::mutex> cacheLock(g_trayGlyphElementsMutex);
         const auto found = g_trayGlyphElements.find(taskbarWindow);
@@ -642,7 +630,7 @@ bool ApplyCachedTrayGlyphs(HWND taskbarWindow, int mode, int& changed) {
         cached = found->second;
     }
 
-    std::vector<Control> elements;
+    std::vector<TextBlock> elements;
     elements.reserve(cached.size());
     for (const auto& weak : cached) {
         auto element = weak.get();
@@ -655,29 +643,30 @@ bool ApplyCachedTrayGlyphs(HWND taskbarWindow, int mode, int& changed) {
     }
 
     std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
-    for (const auto& element : elements) {
+    for (const auto& text : elements) {
         if (mode == 0) {
-            for (auto it = g_savedControlForegrounds.begin(); it != g_savedControlForegrounds.end();) {
+            StopForegroundAnimation(text);
+            for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
                 auto savedElement = it->element.get();
                 if (!savedElement) {
-                    it = g_savedControlForegrounds.erase(it);
+                    it = g_savedForegrounds.erase(it);
                     continue;
                 }
-                if (winrt::get_abi(savedElement) == winrt::get_abi(element)) {
-                    element.Foreground(it->original);
-                    it = g_savedControlForegrounds.erase(it);
+                if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
+                    savedElement.Foreground(it->original);
+                    it = g_savedForegrounds.erase(it);
                     ++changed;
                 } else {
                     ++it;
                 }
             }
         } else {
-            if (!HasSavedControlForeground(element))
-                g_savedControlForegrounds.push_back({ winrt::make_weak(element), element.Foreground() });
+            if (!HasSavedForeground(text))
+                g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
             const winrt::Windows::UI::Color color = mode == 1
                 ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
                 : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-            element.Foreground(SolidColorBrush(color));
+            AnimateForegroundColor(text, color);
             ++changed;
         }
     }
@@ -782,7 +771,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         int changed = 0;
         std::vector<winrt::weak_ref<TextBlock>> refreshedCache;
         ApplyNamedClockText(content, 0, changed, mode, refreshedCache);
-        std::vector<winrt::weak_ref<Control>> refreshedGlyphs;
+        std::vector<winrt::weak_ref<TextBlock>> refreshedGlyphs;
         CollectTaskbarGlyphs(content, 0, false, refreshedGlyphs);
         {
             std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
