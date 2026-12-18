@@ -8,6 +8,7 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#include <map>
 #include <mutex>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -40,10 +41,10 @@ struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nul
 struct ActiveForegroundAnimation { winrt::weak_ref<TextBlock> element; Storyboard storyboard{ nullptr }; };
 std::vector<SavedForeground> g_savedForegrounds;
 std::vector<ActiveForegroundAnimation> g_activeForegroundAnimations;
-// Cache the two native clock TextBlocks so subsequent color changes avoid a
-// full XAML visual-tree walk. Weak references let Explorer discard/recreate
-// taskbar elements without retaining stale UI objects.
-std::vector<winrt::weak_ref<TextBlock>> g_clockTextElements;
+// Cache clock TextBlocks per taskbar HWND: primary and secondary taskbars can
+// belong to different XamlRoots. Weak references avoid retaining stale UI.
+std::map<HWND, std::vector<winrt::weak_ref<TextBlock>>> g_clockTextElements;
+std::mutex g_clockTextElementsMutex;
 std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
@@ -464,7 +465,8 @@ void AnimateForegroundColor(const TextBlock& text, const winrt::Windows::UI::Col
     g_activeForegroundAnimations.push_back({ winrt::make_weak(text), storyboard });
 }
 
-void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int mode) {
+void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int mode,
+                         std::vector<winrt::weak_ref<TextBlock>>& clockCache) {
     if (depth > 28 || changed >= 32) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
@@ -476,14 +478,14 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
                     std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
                     if (mode != 0) {
                         bool alreadyCached = false;
-                        for (const auto& cached : g_clockTextElements) {
+                        for (const auto& cached : clockCache) {
                             auto existing = cached.get();
                             if (existing && winrt::get_abi(existing) == winrt::get_abi(text)) {
                                 alreadyCached = true;
                                 break;
                             }
                         }
-                        if (!alreadyCached) g_clockTextElements.push_back(winrt::make_weak(text));
+                        if (!alreadyCached) clockCache.push_back(winrt::make_weak(text));
                     }
                     if (mode == 0) {
                         StopForegroundAnimation(text);
@@ -514,7 +516,7 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
         const int count = VisualTreeHelper::GetChildrenCount(element);
         for (int i = 0; i < count && changed < 32; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
-            if (child) ApplyNamedClockText(child, depth + 1, changed, mode);
+            if (child) ApplyNamedClockText(child, depth + 1, changed, mode, clockCache);
         }
     } catch (const winrt::hresult_error& error) {
         std::wstringstream line;
@@ -525,21 +527,29 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
         Log(L"Clock text color operation raised an exception.");
     }
 }
-bool ApplyCachedClockText(int mode, int& changed) {
-    std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
-    if (g_clockTextElements.size() != 2) return false;
+bool ApplyCachedClockText(HWND taskbarWindow, int mode, int& changed) {
+    std::vector<winrt::weak_ref<TextBlock>> cachedElements;
+    {
+        std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
+        const auto found = g_clockTextElements.find(taskbarWindow);
+        if (found == g_clockTextElements.end() || found->second.size() != 2)
+            return false;
+        cachedElements = found->second;
+    }
 
     std::vector<TextBlock> elements;
-    elements.reserve(g_clockTextElements.size());
-    for (const auto& cached : g_clockTextElements) {
+    elements.reserve(cachedElements.size());
+    for (const auto& cached : cachedElements) {
         auto element = cached.get();
         if (!element) {
-            g_clockTextElements.clear();
+            std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
+            g_clockTextElements.erase(taskbarWindow);
             return false;
         }
         elements.push_back(element);
     }
 
+    std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
     for (const auto& text : elements) {
         if (mode == 0) {
             StopForegroundAnimation(text);
@@ -567,7 +577,10 @@ bool ApplyCachedClockText(int mode, int& changed) {
             ++changed;
         }
     }
-    if (mode == 0) g_clockTextElements.clear();
+    if (mode == 0) {
+        std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
+        g_clockTextElements.erase(taskbarWindow);
+    }
     return true;
 }
 
@@ -656,11 +669,13 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
             return;
         }
         int changed = 0;
-        const bool usedCache = ApplyCachedClockText(mode, changed);
+        const bool usedCache = ApplyCachedClockText(taskbarWindow, mode, changed);
         if (!usedCache) {
-            if (mode == 0) g_clockTextElements.clear();
-            ApplyNamedClockText(content, 0, changed, mode);
-            if (mode == 0) g_clockTextElements.clear();
+            std::vector<winrt::weak_ref<TextBlock>> refreshedCache;
+            ApplyNamedClockText(content, 0, changed, mode, refreshedCache);
+            std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
+            if (mode == 0) g_clockTextElements.erase(taskbarWindow);
+            else g_clockTextElements[taskbarWindow] = std::move(refreshedCache);
         }
         std::wstringstream summary;
         summary << L"Clock text elements changed/restored: " << changed << L" mode=" << mode;
