@@ -13,6 +13,7 @@
 #include <vector>
 #include <map>
 #include <mutex>
+#include <limits>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
@@ -955,7 +956,9 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                           int& imageCandidatesLogged, int& nodesVisited,
                           const TrayIconTargetRects& targetRects,
                           winrt::weak_ref<Image>& earTrumpetCandidate,
-                          winrt::weak_ref<Image>& weChatCandidate) {
+                          winrt::weak_ref<Image>& weChatCandidate,
+                          double& earTrumpetBestDistance,
+                          double& weChatBestDistance) {
     // Bound traversal independently from the number of native text glyphs.
     // Otherwise 24 early AdaptiveTextBlocks can hide later third-party Images.
     if (depth > 28 || nodesVisited >= 4096) return;
@@ -1028,15 +1031,39 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                             static_cast<LONG>(std::lround(top)),
                             static_cast<LONG>(std::lround(right)),
                             static_cast<LONG>(std::lround(bottom)) };
+                        auto centerDistanceSquared = [](const RECT& a, const RECT& b) {
+                            const double ax = (static_cast<double>(a.left) + a.right) * 0.5;
+                            const double ay = (static_cast<double>(a.top) + a.bottom) * 0.5;
+                            const double bx = (static_cast<double>(b.left) + b.right) * 0.5;
+                            const double by = (static_cast<double>(b.top) + b.bottom) * 0.5;
+                            const double dx = ax - bx, dy = ay - by;
+                            return dx * dx + dy * dy;
+                        };
                         if ((targetRects.flags & 1) &&
                             ImageCenterInsideTarget(imageRect, targetRects.earTrumpet)) {
-                            earTrumpetCandidate = winrt::make_weak(image);
-                            Log(L"Matched EarTrumpet UIA rectangle to its exact XAML Image.");
+                            const double distance = centerDistanceSquared(imageRect, targetRects.earTrumpet);
+                            if (distance < earTrumpetBestDistance) {
+                                earTrumpetBestDistance = distance;
+                                earTrumpetCandidate = winrt::make_weak(image);
+                                std::wstringstream match;
+                                match << L"Selected EarTrumpet image candidate; centerDistanceSquared="
+                                      << distance << L" rect=(" << imageRect.left << L"," << imageRect.top
+                                      << L"," << imageRect.right << L"," << imageRect.bottom << L").";
+                                Log(match.str());
+                            }
                         }
                         if ((targetRects.flags & 2) &&
                             ImageCenterInsideTarget(imageRect, targetRects.weChat)) {
-                            weChatCandidate = winrt::make_weak(image);
-                            Log(L"Matched WeChat input UIA rectangle to its exact XAML Image.");
+                            const double distance = centerDistanceSquared(imageRect, targetRects.weChat);
+                            if (distance < weChatBestDistance) {
+                                weChatBestDistance = distance;
+                                weChatCandidate = winrt::make_weak(image);
+                                std::wstringstream match;
+                                match << L"Selected WeChat image candidate; centerDistanceSquared="
+                                      << distance << L" rect=(" << imageRect.left << L"," << imageRect.top
+                                      << L"," << imageRect.right << L"," << imageRect.bottom << L").";
+                                Log(match.str());
+                            }
                         }
                     }
                 } catch (...) {
@@ -1054,7 +1081,8 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                                              depth + 1, include, glyphs,
                                              imageCandidatesLogged, nodesVisited,
                                              targetRects, earTrumpetCandidate,
-                                             weChatCandidate);
+                                             weChatCandidate, earTrumpetBestDistance,
+                                             weChatBestDistance);
         }
     } catch (...) {
         // Best-effort discovery; never interrupt clock coloring.
@@ -1224,9 +1252,12 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
         int nodesVisited = 0;
         winrt::weak_ref<Image> earTrumpetCandidate;
         winrt::weak_ref<Image> weChatCandidate;
+        double earTrumpetBestDistance = (std::numeric_limits<double>::max)();
+        double weChatBestDistance = (std::numeric_limits<double>::max)();
         CollectTaskbarGlyphs(content, content, taskbarWindow, 0, false,
                              refreshedGlyphs, imageCandidatesLogged, nodesVisited,
-                             targetRects, earTrumpetCandidate, weChatCandidate);
+                             targetRects, earTrumpetCandidate, weChatCandidate,
+                             earTrumpetBestDistance, weChatBestDistance);
         if (targetRects.flags & 1) {
             if (!earTrumpetCandidate.get()) {
                 std::wstringstream line;
