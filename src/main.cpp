@@ -719,6 +719,96 @@ void InspectTaskbarUi() {
     if (uninitialize) CoUninitialize();
     Log(L"UIA inspection finished. Review traywhite.log.");
 }
+
+struct TrayIconTargetRects {
+    DWORD magic = 0x54575231; // TWR1
+    DWORD flags = 0;
+    RECT earTrumpet{};
+    RECT weChat{};
+};
+constexpr wchar_t kTrayIconTargetsMappingName[] = L"Local\\TrayWhite.IconTargets.v1";
+
+TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
+    TrayIconTargetRects targets{};
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninitialize = SUCCEEDED(init);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) {
+        Log(L"Tray icon target lookup skipped: COM initialization failed.");
+        return targets;
+    }
+
+    IUIAutomation* automation = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&automation));
+    IUIAutomationElement* root = nullptr;
+    IUIAutomationCondition* all = nullptr;
+    IUIAutomationElementArray* elements = nullptr;
+    if (SUCCEEDED(hr) && automation)
+        hr = automation->ElementFromHandle(taskbar, &root);
+    if (SUCCEEDED(hr) && root)
+        hr = automation->CreateTrueCondition(&all);
+    if (SUCCEEDED(hr) && all && root)
+        hr = root->FindAll(TreeScope_Descendants, all, &elements);
+
+    if (SUCCEEDED(hr) && elements) {
+        int count = 0;
+        elements->get_Length(&count);
+        for (int i = 0; i < count; ++i) {
+            IUIAutomationElement* element = nullptr;
+            if (FAILED(elements->GetElement(i, &element)) || !element) continue;
+            BSTR rawName = nullptr;
+            RECT rect{};
+            element->get_CurrentName(&rawName);
+            element->get_CurrentBoundingRectangle(&rect);
+            std::wstring name = rawName ? rawName : L"";
+            if (rawName) SysFreeString(rawName);
+            std::transform(name.begin(), name.end(), name.begin(),
+                [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+
+            const bool validRect = rect.right > rect.left && rect.bottom > rect.top;
+            if (validRect && !(targets.flags & 1) &&
+                name.find(L"eartrumpet") != std::wstring::npos) {
+                targets.earTrumpet = rect;
+                targets.flags |= 1;
+            }
+            if (validRect && !(targets.flags & 2) &&
+                (name.find(L"微信输入法") != std::wstring::npos ||
+                 name.find(L"wechat") != std::wstring::npos)) {
+                targets.weChat = rect;
+                targets.flags |= 2;
+            }
+            element->Release();
+            if ((targets.flags & 3) == 3) break;
+        }
+    }
+
+    if (elements) elements->Release();
+    if (all) all->Release();
+    if (root) root->Release();
+    if (automation) automation->Release();
+    if (uninitialize) CoUninitialize();
+
+    if (targets.flags & 1) {
+        std::wstringstream line;
+        line << L"UIA matched EarTrumpet tray icon rect=("
+             << targets.earTrumpet.left << L"," << targets.earTrumpet.top << L","
+             << targets.earTrumpet.right << L"," << targets.earTrumpet.bottom << L")";
+        Log(line.str());
+    } else {
+        Log(L"UIA did not expose an EarTrumpet tray icon name; image recoloring remains disabled for it.");
+    }
+    if (targets.flags & 2) {
+        std::wstringstream line;
+        line << L"UIA matched WeChat input tray icon rect=("
+             << targets.weChat.left << L"," << targets.weChat.top << L","
+             << targets.weChat.right << L"," << targets.weChat.bottom << L")";
+        Log(line.str());
+    } else {
+        Log(L"UIA did not expose a WeChat input tray icon name; image recoloring remains disabled for it.");
+    }
+    return targets;
+}
+
 bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
     if (!taskbar || !IsWindow(taskbar)) {
         Log(L"XAML probe skipped: taskbar window is unavailable.");
@@ -808,11 +898,27 @@ bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
     } else {
         FreeLibrary(adapter);
     }
+    const TrayIconTargetRects targetRects = FindTrayIconTargetRects(taskbar);
+    HANDLE targetMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        0, sizeof(targetRects), kTrayIconTargetsMappingName);
+    if (targetMapping) {
+        void* view = MapViewOfFile(targetMapping, FILE_MAP_WRITE, 0, 0, sizeof(targetRects));
+        if (view) {
+            memcpy(view, &targetRects, sizeof(targetRects));
+            UnmapViewOfFile(view);
+        } else {
+            Log(L"Tray icon target mapping could not be written; image recoloring will be skipped.");
+        }
+    } else {
+        Log(L"Tray icon target mapping could not be created; image recoloring will be skipped.");
+    }
+
     const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ColorCommand.v2");
     DWORD_PTR messageResult = 0;
     const BOOL sent = probeMessage && SendMessageTimeoutW(
         taskbar, probeMessage, static_cast<WPARAM>(colorMode), 0,
         SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &messageResult);
+    if (targetMapping) CloseHandle(targetMapping);
     if (!sent) {
         const DWORD error = GetLastError();
         std::wstringstream line;

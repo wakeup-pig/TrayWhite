@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <cmath>
+#include <utility>
+#include <robuffer.h>
 #include <sstream>
 #include <vector>
 #include <map>
@@ -14,10 +17,12 @@
 #undef GetCurrentTime
 #endif
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Media.Animation.h>
+#include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
 
@@ -33,6 +38,11 @@ using winrt::Windows::UI::Xaml::Media::Animation::EasingMode;
 using winrt::Windows::UI::Xaml::UIElement;
 using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
+using winrt::Windows::UI::Xaml::Media::ImageSource;
+using winrt::Windows::UI::Xaml::Controls::Image;
+using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
+using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
+using winrt::Windows::Storage::Streams::DataReader;
 
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
@@ -84,6 +94,258 @@ void Log(const std::wstring& message) {
         WriteFile(file, utf8.data(), static_cast<DWORD>(bytes - 1), &written, nullptr);
     }
     CloseHandle(file);
+}
+
+struct TrayIconTargetRects {
+    DWORD magic = 0x54575231;
+    DWORD flags = 0;
+    RECT earTrumpet{};
+    RECT weChat{};
+};
+constexpr wchar_t kTrayIconTargetsMappingName[] = L"Local\\TrayWhite.IconTargets.v1";
+
+TrayIconTargetRects ReadTrayIconTargetRects() {
+    TrayIconTargetRects result{};
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, kTrayIconTargetsMappingName);
+    if (!mapping) return result;
+    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(result));
+    if (view) {
+        memcpy(&result, view, sizeof(result));
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(mapping);
+    if (result.magic != 0x54575231) return TrayIconTargetRects{};
+    return result;
+}
+
+bool RectsMatch(const RECT& a, const RECT& b) {
+    constexpr LONG tolerance = 3;
+    return std::abs(a.left - b.left) <= tolerance &&
+           std::abs(a.top - b.top) <= tolerance &&
+           std::abs(a.right - b.right) <= tolerance &&
+           std::abs(a.bottom - b.bottom) <= tolerance;
+}
+
+struct TargetImageState {
+    winrt::weak_ref<Image> image;
+    ImageSource original{ nullptr };
+    WriteableBitmap bitmap{ nullptr };
+    std::vector<uint8_t> alpha;
+    int desiredMode = 0;
+    bool pending = false;
+};
+std::map<std::pair<HWND, int>, TargetImageState> g_targetImageStates;
+std::mutex g_targetImageStatesMutex;
+
+void WriteTintedPixels(const WriteableBitmap& bitmap,
+                       const std::vector<uint8_t>& alpha, int mode) {
+    if (!bitmap || alpha.empty()) return;
+    auto pixelBuffer = bitmap.PixelBuffer();
+    auto access = pixelBuffer.as<IBufferByteAccess>();
+    uint8_t* destination = nullptr;
+    winrt::check_hresult(access->Buffer(&destination));
+    if (!destination) return;
+    const bool white = mode == 1;
+    for (size_t i = 0; i < alpha.size(); ++i) {
+        const uint8_t value = white ? alpha[i] : 0;
+        destination[i * 4 + 0] = value;
+        destination[i * 4 + 1] = value;
+        destination[i * 4 + 2] = value;
+        destination[i * 4 + 3] = alpha[i];
+    }
+}
+
+bool IsSameImage(const winrt::weak_ref<Image>& weak, const Image& image) {
+    auto current = weak.get();
+    return current && winrt::get_abi(current) == winrt::get_abi(image);
+}
+
+winrt::fire_and_forget BuildTintedTrayImageAsync(
+    HWND taskbarWindow, int targetKind, winrt::weak_ref<Image> weakImage,
+    ImageSource originalSource) {
+    auto image = weakImage.get();
+    if (!image) co_return;
+    try {
+        RenderTargetBitmap rendered;
+        co_await rendered.RenderAsync(image);
+        auto pixelsBuffer = co_await rendered.GetPixelsAsync();
+        const uint32_t width = rendered.PixelWidth();
+        const uint32_t height = rendered.PixelHeight();
+        if (width == 0 || height == 0 || pixelsBuffer.Length() < width * height * 4) {
+            throw winrt::hresult_error(E_FAIL, L"Rendered tray image returned an empty pixel buffer.");
+        }
+
+        std::vector<uint8_t> bgra(pixelsBuffer.Length());
+        auto reader = DataReader::FromBuffer(pixelsBuffer);
+        reader.ReadBytes(bgra);
+        std::vector<uint8_t> alpha;
+        alpha.reserve(static_cast<size_t>(width) * height);
+        for (size_t i = 3; i < bgra.size(); i += 4) alpha.push_back(bgra[i]);
+
+        WriteableBitmap tinted(static_cast<int32_t>(width), static_cast<int32_t>(height));
+        int desiredMode = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+            const auto key = std::make_pair(taskbarWindow, targetKind);
+            auto found = g_targetImageStates.find(key);
+            if (found == g_targetImageStates.end() ||
+                !IsSameImage(found->second.image, image)) co_return;
+            desiredMode = found->second.desiredMode;
+            if (desiredMode == 0) {
+                g_targetImageStates.erase(found);
+                co_return;
+            }
+        }
+
+        WriteTintedPixels(tinted, alpha, desiredMode);
+        {
+            std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+            const auto key = std::make_pair(taskbarWindow, targetKind);
+            auto found = g_targetImageStates.find(key);
+            if (found == g_targetImageStates.end() ||
+                !IsSameImage(found->second.image, image)) co_return;
+            found->second.original = originalSource;
+            found->second.bitmap = tinted;
+            found->second.alpha = std::move(alpha);
+            found->second.pending = false;
+        }
+        image.Source(tinted);
+        Log(targetKind == 1
+            ? L"EarTrumpet tray image converted to a monochrome alpha mask."
+            : L"WeChat input tray image converted to a monochrome alpha mask.");
+    } catch (const winrt::hresult_error& error) {
+        {
+            std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+            const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, targetKind));
+            if (found != g_targetImageStates.end() &&
+                IsSameImage(found->second.image, image)) found->second.pending = false;
+        }
+        std::wstringstream line;
+        line << L"Tray image recoloring failed; kind=" << targetKind
+             << L" HRESULT=0x" << std::hex << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+        const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, targetKind));
+        if (found != g_targetImageStates.end() &&
+            IsSameImage(found->second.image, image)) found->second.pending = false;
+        Log(L"Tray image recoloring failed with an unexpected exception.");
+    }
+}
+
+void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
+                          const winrt::weak_ref<Image>& candidate, int mode) {
+    auto image = candidate.get();
+    if (!image) return;
+
+    Image oldImage{ nullptr };
+    ImageSource oldOriginal{ nullptr };
+    ImageSource original{ nullptr };
+    WriteableBitmap cachedBitmap{ nullptr };
+    std::vector<uint8_t> cachedAlpha;
+    bool startBuild = false;
+    bool restoreOnly = false;
+    {
+        std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+        const auto key = std::make_pair(taskbarWindow, targetKind);
+        auto found = g_targetImageStates.find(key);
+        if (found != g_targetImageStates.end() &&
+            !IsSameImage(found->second.image, image)) {
+            oldImage = found->second.image.get();
+            oldOriginal = found->second.original;
+            g_targetImageStates.erase(found);
+            found = g_targetImageStates.end();
+        }
+
+        if (found != g_targetImageStates.end() && found->second.bitmap) {
+            const auto currentSource = image.Source();
+            if (currentSource &&
+                winrt::get_abi(currentSource) != winrt::get_abi(found->second.bitmap)) {
+                // The owning tray app replaced its HICON/image source. Treat
+                // that new source as the new original before rebuilding tint.
+                found->second.original = currentSource;
+                found->second.bitmap = nullptr;
+                found->second.alpha.clear();
+                found->second.pending = false;
+            }
+        }
+
+        if (mode == 0) {
+            if (found != g_targetImageStates.end()) {
+                if (found->second.pending) {
+                    found->second.desiredMode = 0;
+                } else {
+                    oldImage = found->second.image.get();
+                    oldOriginal = found->second.original;
+                    g_targetImageStates.erase(found);
+                }
+                restoreOnly = true;
+            }
+        } else if (found != g_targetImageStates.end()) {
+            found->second.desiredMode = mode;
+            if (found->second.bitmap) {
+                cachedBitmap = found->second.bitmap;
+                cachedAlpha = found->second.alpha;
+            } else if (!found->second.pending) {
+                found->second.pending = true;
+                original = found->second.original;
+                startBuild = true;
+            }
+        } else {
+            TargetImageState state;
+            state.image = candidate;
+            state.original = image.Source();
+            state.desiredMode = mode;
+            state.pending = true;
+            original = state.original;
+            g_targetImageStates.emplace(key, std::move(state));
+            startBuild = true;
+        }
+    }
+
+    if (oldImage && oldOriginal) {
+        try { oldImage.Source(oldOriginal); } catch (...) {}
+    }
+    if (restoreOnly || mode == 0) return;
+
+    if (cachedBitmap) {
+        WriteTintedPixels(cachedBitmap, cachedAlpha, mode);
+        image.Source(cachedBitmap);
+    } else if (startBuild) {
+        BuildTintedTrayImageAsync(taskbarWindow, targetKind, candidate, original);
+    }
+}
+
+bool ApplyCachedTargetTrayImages(HWND taskbarWindow, int mode, DWORD targetFlags) {
+    bool allFound = true;
+    for (int kind = 1; kind <= 2; ++kind) {
+        const DWORD flag = kind == 1 ? 1u : 2u;
+        // On shutdown restore every image we have touched, even if UIA no
+        // longer exposes its tray button name.
+        if (mode != 0 && (targetFlags & flag) == 0) continue;
+        winrt::weak_ref<Image> cached;
+        {
+            std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+            const auto key = std::make_pair(taskbarWindow, kind);
+            const auto found = g_targetImageStates.find(key);
+            if (found != g_targetImageStates.end()) {
+                cached = found->second.image;
+                if (!cached.get()) g_targetImageStates.erase(found);
+            }
+        }
+        if (!cached.get()) {
+            if (mode != 0 && (targetFlags & flag)) allFound = false;
+            continue;
+        }
+        ApplyTargetTrayImage(taskbarWindow, kind, cached, mode);
+        if (mode != 0) {
+            std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+            const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, kind));
+            if (found == g_targetImageStates.end() || found->second.pending ||
+                !found->second.bitmap) allFound = false;
+        }
+    }
+    return allFound;
 }
 
 bool IsReadable(const void* address, size_t bytes) {
@@ -607,7 +869,10 @@ std::wstring DescribeElementPath(UIElement element) {
 void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent,
                           HWND taskbarWindow, int depth, bool insideSystemGlyphArea,
                           std::vector<winrt::weak_ref<TextBlock>>& glyphs,
-                          int& imageCandidatesLogged, int& nodesVisited) {
+                          int& imageCandidatesLogged, int& nodesVisited,
+                          const TrayIconTargetRects& targetRects,
+                          winrt::weak_ref<Image>& earTrumpetCandidate,
+                          winrt::weak_ref<Image>& weChatCandidate) {
     // Bound traversal independently from the number of native text glyphs.
     // Otherwise 24 early AdaptiveTextBlocks can hide later third-party Images.
     if (depth > 28 || nodesVisited >= 4096) return;
@@ -670,10 +935,26 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                     if (GetWindowRect(taskbarWindow, &taskbarRect)) {
                         const double left = taskbarRect.left + point.X * scale;
                         const double top = taskbarRect.top + point.Y * scale;
+                        const double right = left + imageWidth * scale;
+                        const double bottom = top + imageHeight * scale;
                         diagnostic << L" screenRect=(" << left << L"," << top
-                                   << L"," << left + imageWidth * scale
-                                   << L"," << top + imageHeight * scale
+                                   << L"," << right << L"," << bottom
                                    << L") rasterizationScale=" << scale;
+                        const RECT imageRect{
+                            static_cast<LONG>(std::lround(left)),
+                            static_cast<LONG>(std::lround(top)),
+                            static_cast<LONG>(std::lround(right)),
+                            static_cast<LONG>(std::lround(bottom)) };
+                        if ((targetRects.flags & 1) &&
+                            RectsMatch(imageRect, targetRects.earTrumpet)) {
+                            earTrumpetCandidate = winrt::make_weak(image);
+                            Log(L"Matched EarTrumpet UIA rectangle to its exact XAML Image.");
+                        }
+                        if ((targetRects.flags & 2) &&
+                            RectsMatch(imageRect, targetRects.weChat)) {
+                            weChatCandidate = winrt::make_weak(image);
+                            Log(L"Matched WeChat input UIA rectangle to its exact XAML Image.");
+                        }
                     }
                 } catch (...) {
                     diagnostic << L" screenRect=<transform-unavailable>";
@@ -688,7 +969,9 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) CollectTaskbarGlyphs(child, rootContent, taskbarWindow,
                                              depth + 1, include, glyphs,
-                                             imageCandidatesLogged, nodesVisited);
+                                             imageCandidatesLogged, nodesVisited,
+                                             targetRects, earTrumpetCandidate,
+                                             weChatCandidate);
         }
     } catch (...) {
         // Best-effort discovery; never interrupt clock coloring.
@@ -757,7 +1040,8 @@ bool ApplyCachedTrayGlyphs(HWND taskbarWindow, int mode, int& changed) {
     return true;
 }
 
-void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
+void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
+                  const TrayIconTargetRects& targetRects) {
     // Fast path: reuse live native clock TextBlocks before touching the
     // build-specific taskbar interfaces or reacquiring the XamlRoot.
     // Avoid disk logging here: this runs on Explorer's UI thread for every
@@ -765,7 +1049,9 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     int cachedChanged = 0;
     const bool clockCached = ApplyCachedClockText(taskbarWindow, mode, cachedChanged);
     const bool glyphsCached = ApplyCachedTrayGlyphs(taskbarWindow, mode, cachedChanged);
-    if (clockCached && glyphsCached) return;
+    const bool targetImagesCached = ApplyCachedTargetTrayImages(
+        taskbarWindow, mode, targetRects.flags);
+    if (clockCached && glyphsCached && targetImagesCached) return;
     if (!traywhite::symbols::kAvailable) {
         Log(L"Probe refused: no build-matched symbol table was generated.");
         return;
@@ -853,8 +1139,15 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         std::vector<winrt::weak_ref<TextBlock>> refreshedGlyphs;
         int imageCandidatesLogged = 0;
         int nodesVisited = 0;
+        winrt::weak_ref<Image> earTrumpetCandidate;
+        winrt::weak_ref<Image> weChatCandidate;
         CollectTaskbarGlyphs(content, content, taskbarWindow, 0, false,
-                             refreshedGlyphs, imageCandidatesLogged, nodesVisited);
+                             refreshedGlyphs, imageCandidatesLogged, nodesVisited,
+                             targetRects, earTrumpetCandidate, weChatCandidate);
+        if (targetRects.flags & 1)
+            ApplyTargetTrayImage(taskbarWindow, 1, earTrumpetCandidate, mode);
+        if (targetRects.flags & 2)
+            ApplyTargetTrayImage(taskbarWindow, 2, weChatCandidate, mode);
         {
             std::wstringstream diagnostic;
             diagnostic << L"Taskbar visual-tree scan complete: nodes=" << nodesVisited
@@ -907,7 +1200,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                 wchar_t className[128]{};
                 GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
                 const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
-                ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
+                const TrayIconTargetRects targetRects = ReadTrayIconTargetRects();
+                ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam),
+                             targetRects);
             }
         }
     }
