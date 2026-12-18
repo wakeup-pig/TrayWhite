@@ -665,7 +665,12 @@ bool ApplyCachedTrayGlyphs(HWND taskbarWindow, int mode, int& changed) {
     {
         std::lock_guard<std::mutex> cacheLock(g_trayGlyphElementsMutex);
         const auto found = g_trayGlyphElements.find(taskbarWindow);
-        if (found == g_trayGlyphElements.end()) return false;
+        // An empty glyph cache is not a successful discovery: taskbar
+        // XAML can populate tray elements after the clock has already been
+        // discovered. Force a fresh visual-tree probe on the next color
+        // command instead of permanently treating "found nothing" as cached.
+        if (found == g_trayGlyphElements.end() || found->second.empty())
+            return false;
         cached = found->second;
     }
 
