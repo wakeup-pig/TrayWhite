@@ -24,6 +24,7 @@ namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
+constexpr UINT WM_AUTO_MODE_CHANGED = WM_APP + 2;
 enum class Mode { Auto, White, Black };
 Mode g_mode = Mode::Auto;
 HWND g_hwnd = nullptr;
@@ -33,7 +34,9 @@ Mode g_autoContrastMode = Mode::White;
 bool g_autoInitialized = false;
 ULONGLONG g_lastApplyTick = 0;
 Mode g_lastAppliedMode = Mode::Auto;
-bool g_timerResolutionActive = false;
+volatile LONG g_autoContrastModeValue = 1;
+HANDLE g_samplerStopEvent = nullptr;
+HANDLE g_samplerThread = nullptr;
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
 
@@ -168,6 +171,7 @@ void UpdateAutoContrastMode(double luminance) {
 
     if (!g_autoInitialized) {
         g_autoContrastMode = ChooseAutoContrastMode(luminance);
+        InterlockedExchange(&g_autoContrastModeValue, static_cast<LONG>(g_autoContrastMode));
         g_autoInitialized = true;
         pendingMode = Mode::Auto;
         pendingSamples = 0;
@@ -197,10 +201,54 @@ void UpdateAutoContrastMode(double luminance) {
 
     if (++pendingSamples >= kRequiredStableSamples) {
         g_autoContrastMode = target;
+        InterlockedExchange(&g_autoContrastModeValue, static_cast<LONG>(target));
         pendingMode = Mode::Auto;
         pendingSamples = 0;
-        Log(std::wstring(L"Auto contrast state confirmed by consecutive samples; switching to: ") +
-            (target == Mode::White ? L"White" : L"Black") + L".");
+    }
+}
+
+Mode AutoContrastModeSnapshot() {
+    return static_cast<Mode>(InterlockedCompareExchange(&g_autoContrastModeValue, 0, 0));
+}
+
+DWORD WINAPI ContrastSamplerThread(void*) {
+    while (WaitForSingleObject(g_samplerStopEvent, 10) == WAIT_TIMEOUT) {
+        const double value = SampleTaskbarLuma();
+        if (value < 0.0) continue;
+        const Mode previous = AutoContrastModeSnapshot();
+        UpdateAutoContrastMode(value);
+        const Mode current = AutoContrastModeSnapshot();
+        if (current != previous && g_hwnd) {
+            PostMessageW(g_hwnd, WM_AUTO_MODE_CHANGED, static_cast<WPARAM>(current), 0);
+        }
+    }
+    return 0;
+}
+
+void StartContrastSampler() {
+    g_samplerStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_samplerStopEvent) {
+        Log(L"Contrast sampler event creation failed; automatic contrast sampling is unavailable.");
+        return;
+    }
+    g_samplerThread = CreateThread(nullptr, 0, ContrastSamplerThread, nullptr, 0, nullptr);
+    if (!g_samplerThread) {
+        Log(L"Contrast sampler thread creation failed; automatic contrast sampling is unavailable.");
+        CloseHandle(g_samplerStopEvent);
+        g_samplerStopEvent = nullptr;
+    }
+}
+
+void StopContrastSampler() {
+    if (g_samplerStopEvent) SetEvent(g_samplerStopEvent);
+    if (g_samplerThread) {
+        WaitForSingleObject(g_samplerThread, INFINITE);
+        CloseHandle(g_samplerThread);
+        g_samplerThread = nullptr;
+    }
+    if (g_samplerStopEvent) {
+        CloseHandle(g_samplerStopEvent);
+        g_samplerStopEvent = nullptr;
     }
 }
 
