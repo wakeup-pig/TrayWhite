@@ -213,6 +213,20 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
         const auto liveSource = image.Source();
         if (liveSource &&
             winrt::get_unknown(liveSource) != winrt::get_unknown(originalSource)) {
+            // A newer coroutine may already have published our own tinted
+            // bitmap. Do not mistake that adapter-owned source for an app
+            // refresh; doing so creates an endless render/recolor cycle.
+            {
+                std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+                const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, targetKind));
+                if (found != g_targetImageStates.end() &&
+                    IsSameImage(found->second.image, image) &&
+                    found->second.bitmap &&
+                    winrt::get_unknown(liveSource) == winrt::get_unknown(found->second.bitmap)) {
+                    found->second.pending = false;
+                    co_return;
+                }
+            }
             ImageSource refreshedSource{ nullptr };
             bool restart = false;
             {
@@ -439,8 +453,15 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
     if (restoreOnly || mode == 0) return;
 
     if (cachedBitmap) {
+        // Update the cached pixel buffer in place. Reassigning Image.Source on
+        // every probe raises SourceProperty callbacks and can make the tray
+        // repeatedly invalidate/rebuild the same icon while its flyout opens.
         WriteTintedPixels(cachedBitmap, cachedAlpha, mode);
-        image.Source(cachedBitmap);
+        const auto liveSource = image.Source();
+        if (!liveSource ||
+            winrt::get_unknown(liveSource) != winrt::get_unknown(cachedBitmap)) {
+            image.Source(cachedBitmap);
+        }
     } else if (startBuild) {
         Log(targetKind == 1
             ? L"EarTrumpet image tint render queued."
@@ -1089,6 +1110,11 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                 return;
             }
 
+            // The overflow chevron on current taskbar builds is not always
+            // represented by IconElement. It can be a FontIcon/TextBlock or a
+            // Path nested inside the button template. Record every renderable
+            // foreground/fill candidate at the chevron hit target and choose
+            // the closest one after traversal.
             auto iconElement = framework.try_as<winrt::Windows::UI::Xaml::Controls::IconElement>();
             if (iconElement && (targetRects.flags & 4)) {
                 try {
