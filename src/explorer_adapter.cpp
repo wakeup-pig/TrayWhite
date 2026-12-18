@@ -24,6 +24,7 @@
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/base.h>
 
 struct __declspec(uuid("905a0fef-bc53-11df-8c49-001e4fc686da")) IBufferByteAccess : ::IUnknown {
@@ -45,6 +46,7 @@ using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 using winrt::Windows::UI::Xaml::Media::ImageSource;
 using winrt::Windows::UI::Xaml::Controls::Image;
+using winrt::Windows::UI::Xaml::Shapes::Shape;
 using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
 using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
 using winrt::Windows::Storage::Streams::DataReader;
@@ -154,8 +156,9 @@ std::map<std::pair<HWND, int>, TargetImageState> g_targetImageStates;
 std::mutex g_targetImageStatesMutex;
 
 struct TargetIconState {
-    winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement> icon;
+    winrt::weak_ref<FrameworkElement> element;
     Brush original{ nullptr };
+    int propertyKind = 0; // 1 = Shape.Fill, 2 = Foreground.
 };
 std::map<HWND, TargetIconState> g_overflowIconStates;
 std::mutex g_overflowIconStatesMutex;
@@ -479,35 +482,63 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
     }
 }
 
+int GetOverflowColorPropertyKind(const FrameworkElement& element) {
+    if (element.try_as<Shape>()) return 1;
+    if (element.try_as<winrt::Windows::UI::Xaml::Controls::IconElement>() ||
+        element.try_as<TextBlock>() || element.try_as<Control>()) return 2;
+    return 0;
+}
+
+Brush GetOverflowElementBrush(const FrameworkElement& element, int propertyKind) {
+    if (propertyKind == 1) return element.as<Shape>().Fill();
+    if (propertyKind == 2) {
+        if (auto icon = element.try_as<winrt::Windows::UI::Xaml::Controls::IconElement>()) return icon.Foreground();
+        if (auto text = element.try_as<TextBlock>()) return text.Foreground();
+        if (auto control = element.try_as<Control>()) return control.Foreground();
+    }
+    return nullptr;
+}
+
+void SetOverflowElementBrush(const FrameworkElement& element, int propertyKind, const Brush& brush) {
+    if (propertyKind == 1) element.as<Shape>().Fill(brush);
+    else if (propertyKind == 2) {
+        if (auto icon = element.try_as<winrt::Windows::UI::Xaml::Controls::IconElement>()) icon.Foreground(brush);
+        else if (auto text = element.try_as<TextBlock>()) text.Foreground(brush);
+        else if (auto control = element.try_as<Control>()) control.Foreground(brush);
+    }
+}
+
 void ApplyTargetOverflowIcon(HWND taskbarWindow,
-    const winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement>& candidate,
-    int mode) {
-    auto icon = candidate.get();
-    if (!icon) return;
+    const winrt::weak_ref<FrameworkElement>& candidate, int mode) {
+    auto element = candidate.get();
+    if (!element) return;
     std::lock_guard<std::mutex> lock(g_overflowIconStatesMutex);
     auto found = g_overflowIconStates.find(taskbarWindow);
     if (found != g_overflowIconStates.end()) {
-        auto previous = found->second.icon.get();
-        if (!previous || winrt::get_abi(previous) != winrt::get_abi(icon)) {
-            if (previous && found->second.original) {
-                try { previous.Foreground(found->second.original); } catch (...) {}
-            }
+        auto previous = found->second.element.get();
+        if (!previous || winrt::get_abi(previous) != winrt::get_abi(element)) {
+            if (previous && found->second.original)
+                SetOverflowElementBrush(previous, found->second.propertyKind, found->second.original);
             g_overflowIconStates.erase(found);
             found = g_overflowIconStates.end();
         }
     }
     if (mode == 0) {
         if (found != g_overflowIconStates.end()) {
-            if (found->second.original) icon.Foreground(found->second.original);
+            if (found->second.original)
+                SetOverflowElementBrush(element, found->second.propertyKind, found->second.original);
             g_overflowIconStates.erase(found);
-            Log(L"Hidden-icons chevron original foreground restored.");
+            Log(L"Hidden-icons chevron original brush restored.");
         }
         return;
     }
     if (found == g_overflowIconStates.end()) {
+        const int propertyKind = GetOverflowColorPropertyKind(element);
+        if (propertyKind == 0) return;
         TargetIconState state;
-        state.icon = candidate;
-        state.original = icon.Foreground();
+        state.element = candidate;
+        state.propertyKind = propertyKind;
+        state.original = GetOverflowElementBrush(element, propertyKind);
         found = g_overflowIconStates.emplace(taskbarWindow, std::move(state)).first;
     }
     const auto color = mode == 1
@@ -518,12 +549,11 @@ void ApplyTargetOverflowIcon(HWND taskbarWindow,
         g_synchronizedForegroundTarget.R == color.R &&
         g_synchronizedForegroundTarget.G == color.G &&
         g_synchronizedForegroundTarget.B == color.B;
-    if (sharedTargetMatches && g_synchronizedForegroundBrush)
-        icon.Foreground(g_synchronizedForegroundBrush);
-    else
-        icon.Foreground(SolidColorBrush(color));
-    Log(mode == 1 ? L"Hidden-icons chevron foreground set to white."
-                  : L"Hidden-icons chevron foreground set to black.");
+    const Brush targetBrush = sharedTargetMatches && g_synchronizedForegroundBrush
+        ? g_synchronizedForegroundBrush : Brush{ SolidColorBrush(color) };
+    SetOverflowElementBrush(element, found->second.propertyKind, targetBrush);
+    Log(mode == 1 ? L"Hidden-icons chevron Fill/Foreground set to white."
+                  : L"Hidden-icons chevron Fill/Foreground set to black.");
 }
 
 bool ApplyCachedTargetTrayImages(HWND taskbarWindow, int mode, DWORD targetFlags) {
@@ -1078,7 +1108,7 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                           const TrayIconTargetRects& targetRects,
                           winrt::weak_ref<Image>& earTrumpetCandidate,
                           winrt::weak_ref<Image>& weChatCandidate,
-                          winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement>& overflowCandidate,
+                          winrt::weak_ref<FrameworkElement>& overflowCandidate,
                           double& earTrumpetBestDistance,
                           double& weChatBestDistance,
                           double& overflowBestDistance) {
@@ -1115,8 +1145,8 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
             // Path nested inside the button template. Record every renderable
             // foreground/fill candidate at the chevron hit target and choose
             // the closest one after traversal.
-            auto iconElement = framework.try_as<winrt::Windows::UI::Xaml::Controls::IconElement>();
-            if (iconElement && (targetRects.flags & 4)) {
+            const int overflowPropertyKind = GetOverflowColorPropertyKind(framework);
+            if (overflowPropertyKind != 0 && (targetRects.flags & 4)) {
                 try {
                     const auto xamlRoot = rootContent.XamlRoot();
                     const double scale = xamlRoot ? xamlRoot.RasterizationScale() : 1.0;
@@ -1138,10 +1168,10 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                             const double distance = dx * dx + dy * dy;
                             if (distance < overflowBestDistance) {
                                 overflowBestDistance = distance;
-                                overflowCandidate = winrt::make_weak(iconElement);
+                                overflowCandidate = winrt::make_weak(framework);
                                 std::wstringstream match;
-                                match << L"Selected hidden-icons chevron IconElement class=\""
-                                      << winrt::get_class_name(iconElement).c_str()
+                                match << L"Selected hidden-icons chevron visual class=\""
+                                      << winrt::get_class_name(framework).c_str()
                                       << L"\" centerDistanceSquared=" << distance;
                                 Log(match.str());
                             }
@@ -1418,7 +1448,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
         int nodesVisited = 0;
         winrt::weak_ref<Image> earTrumpetCandidate;
         winrt::weak_ref<Image> weChatCandidate;
-        winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::IconElement> overflowCandidate;
+        winrt::weak_ref<FrameworkElement> overflowCandidate;
         double earTrumpetBestDistance = (std::numeric_limits<double>::max)();
         double weChatBestDistance = (std::numeric_limits<double>::max)();
         double overflowBestDistance = (std::numeric_limits<double>::max)();
@@ -1439,7 +1469,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
         }
         if (targetRects.flags & 4) {
             if (!overflowCandidate.get())
-                Log(L"Hidden-icons chevron target found by UIA but no matching XAML IconElement was found.");
+                Log(L"Hidden-icons chevron target found by UIA but no matching XAML Fill/Foreground element was found.");
             ApplyTargetOverflowIcon(taskbarWindow, overflowCandidate, mode);
         }
         if (targetRects.flags & 2) {
