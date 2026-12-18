@@ -605,7 +605,8 @@ std::wstring DescribeElementPath(UIElement element) {
 }
 
 void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystemGlyphArea,
-                          std::vector<winrt::weak_ref<TextBlock>>& glyphs) {
+                          std::vector<winrt::weak_ref<TextBlock>>& glyphs,
+                          int& imageCandidatesLogged) {
     if (depth > 28 || glyphs.size() >= 24) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
@@ -631,29 +632,34 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
                 return;
             }
 
-            // Third-party notification icons (including IME indicators) are
-            // commonly rendered as Image rather than AdaptiveTextBlock. Log
-            // candidates only; do not recolor unidentified images or touch
-            // their hit-testing/interaction surface.
-            if (include) {
-                auto image = framework.try_as<winrt::Windows::UI::Xaml::Controls::Image>();
-                if (image && image.Source()) {
-                    std::wstringstream diagnostic;
-                    diagnostic << L"Image icon candidate: path=\""
-                               << DescribeElementPath(element)
-                               << L"\" sourceType=\""
-                               << winrt::get_class_name(image.Source()).c_str()
-                               << L"\" width=" << framework.ActualWidth()
-                               << L" height=" << framework.ActualHeight();
-                    Log(diagnostic.str());
-                }
+            // Third-party tray icons may live below app-specific containers
+            // whose names are not known to Windows. Inspect compact Image
+            // elements throughout this taskbar XAML root instead of gating
+            // discovery on MainStack/InputIndicator ancestry. This is
+            // diagnostic-only: unidentified images are never recolored.
+            auto image = framework.try_as<winrt::Windows::UI::Xaml::Controls::Image>();
+            const double imageWidth = framework.ActualWidth();
+            const double imageHeight = framework.ActualHeight();
+            if (image && image.Source() && imageCandidatesLogged < 48 &&
+                imageWidth >= 8.0 && imageWidth <= 80.0 &&
+                imageHeight >= 8.0 && imageHeight <= 80.0) {
+                std::wstringstream diagnostic;
+                diagnostic << L"Image icon candidate: path=\""
+                           << DescribeElementPath(element)
+                           << L"\" sourceType=\""
+                           << winrt::get_class_name(image.Source()).c_str()
+                           << L"\" width=" << imageWidth
+                           << L" height=" << imageHeight
+                           << L" opacity=" << framework.Opacity();
+                Log(diagnostic.str());
+                ++imageCandidatesLogged;
             }
         }
 
         const int count = VisualTreeHelper::GetChildrenCount(element);
         for (int i = 0; i < count && glyphs.size() < 24; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
-            if (child) CollectTaskbarGlyphs(child, depth + 1, include, glyphs);
+            if (child) CollectTaskbarGlyphs(child, depth + 1, include, glyphs, imageCandidatesLogged);
         }
     } catch (...) {
         // Best-effort discovery; never interrupt clock coloring.
@@ -816,7 +822,10 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         std::vector<winrt::weak_ref<TextBlock>> refreshedCache;
         ApplyNamedClockText(content, 0, changed, mode, refreshedCache);
         std::vector<winrt::weak_ref<TextBlock>> refreshedGlyphs;
-        CollectTaskbarGlyphs(content, 0, false, refreshedGlyphs);
+        int imageCandidatesLogged = 0;
+        CollectTaskbarGlyphs(content, 0, false, refreshedGlyphs, imageCandidatesLogged);
+        if (imageCandidatesLogged == 0)
+            Log(L"No compact Image controls found under taskbar XAML root.");
         {
             std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
             if (mode == 0) g_clockTextElements.erase(taskbarWindow);
