@@ -58,6 +58,10 @@ struct ActiveForegroundAnimation { winrt::weak_ref<TextBlock> element; Storyboar
 std::vector<SavedForeground> g_savedForegrounds;
 
 std::vector<ActiveForegroundAnimation> g_activeForegroundAnimations;
+SolidColorBrush g_synchronizedForegroundBrush{ nullptr };
+winrt::Windows::UI::Color g_synchronizedForegroundTarget{};
+bool g_hasSynchronizedForegroundTarget = false;
+volatile LONG g_lastRequestedMode = 2;
 // Cache clock TextBlocks per taskbar HWND: primary and secondary taskbars can
 // belong to different XamlRoots. Weak references avoid retaining stale UI.
 std::map<HWND, std::vector<winrt::weak_ref<TextBlock>>> g_clockTextElements;
@@ -144,6 +148,7 @@ struct TargetImageState {
     std::vector<uint8_t> alpha;
     int desiredMode = 0;
     bool pending = false;
+    int64_t sourceChangedToken = 0;
 };
 std::map<std::pair<HWND, int>, TargetImageState> g_targetImageStates;
 std::mutex g_targetImageStatesMutex;
@@ -216,13 +221,18 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
                 auto found = g_targetImageStates.find(key);
                 if (found != g_targetImageStates.end() &&
                     IsSameImage(found->second.image, image)) {
+                    refreshedSource = liveSource;
+                    found->second.original = refreshedSource;
+                    found->second.bitmap = nullptr;
+                    found->second.alpha.clear();
                     if (found->second.desiredMode == 0) {
-                        g_targetImageStates.erase(found);
+                        found->second.pending = false;
                     } else {
-                        refreshedSource = liveSource;
-                        found->second.original = refreshedSource;
-                        found->second.pending = true;
-                        restart = true;
+                        const bool callbackAlreadyRestarted = found->second.pending;
+                        if (!callbackAlreadyRestarted) {
+                            found->second.pending = true;
+                            restart = true;
+                        }
                     }
                 }
             }
@@ -262,7 +272,7 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
                 !IsSameImage(found->second.image, image)) co_return;
             desiredMode = found->second.desiredMode;
             if (desiredMode == 0) {
-                g_targetImageStates.erase(found);
+                found->second.pending = false;
                 co_return;
             }
         }
@@ -342,7 +352,9 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
         if (found != g_targetImageStates.end() && found->second.bitmap) {
             const auto currentSource = image.Source();
             if (currentSource &&
-                winrt::get_unknown(currentSource) != winrt::get_unknown(found->second.bitmap)) {
+                winrt::get_unknown(currentSource) != winrt::get_unknown(found->second.bitmap) &&
+                (!found->second.original ||
+                 winrt::get_unknown(currentSource) != winrt::get_unknown(found->second.original))) {
                 // The owning tray app replaced its HICON/image source. Treat
                 // that new source as the new original before rebuilding tint.
                 found->second.original = currentSource;
@@ -354,13 +366,9 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
 
         if (mode == 0) {
             if (found != g_targetImageStates.end()) {
-                if (found->second.pending) {
-                    found->second.desiredMode = 0;
-                } else {
-                    oldImage = found->second.image.get();
-                    oldOriginal = found->second.original;
-                    g_targetImageStates.erase(found);
-                }
+                found->second.desiredMode = 0;
+                oldImage = found->second.image.get();
+                oldOriginal = found->second.original;
                 restoreOnly = true;
             }
         } else if (found != g_targetImageStates.end()) {
@@ -383,6 +391,46 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
             g_targetImageStates.emplace(key, std::move(state));
             startBuild = true;
         }
+    }
+
+    // Observe Image.Source directly: tray apps can replace their bitmap at runtime.
+    bool registerSourceCallback = false;
+    {
+        std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+        const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, targetKind));
+        registerSourceCallback = found != g_targetImageStates.end() &&
+            IsSameImage(found->second.image, image) && found->second.sourceChangedToken == 0;
+    }
+    if (registerSourceCallback) {
+        const auto token = image.RegisterPropertyChangedCallback(Image::SourceProperty(),
+            [taskbarWindow, targetKind, candidate](
+                const winrt::Windows::UI::Xaml::DependencyObject&,
+                const winrt::Windows::UI::Xaml::DependencyProperty&) {
+                auto liveImage = candidate.get();
+                if (!liveImage) return;
+                int desiredMode = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+                    const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, targetKind));
+                    if (found == g_targetImageStates.end() || !IsSameImage(found->second.image, liveImage)) return;
+                    const auto source = liveImage.Source();
+                    if ((source && found->second.original &&
+                         winrt::get_unknown(source) == winrt::get_unknown(found->second.original)) ||
+                        (source && found->second.bitmap &&
+                         winrt::get_unknown(source) == winrt::get_unknown(found->second.bitmap))) return;
+                    found->second.original = source;
+                    found->second.bitmap = nullptr;
+                    found->second.alpha.clear();
+                    found->second.pending = false;
+                    desiredMode = found->second.desiredMode;
+                }
+                if (desiredMode != 0)
+                    ApplyTargetTrayImage(taskbarWindow, targetKind, candidate, desiredMode);
+            });
+        std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+        const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, targetKind));
+        if (found != g_targetImageStates.end() && IsSameImage(found->second.image, image))
+            found->second.sourceChangedToken = token;
     }
 
     if (oldImage && oldOriginal) {
@@ -444,8 +492,14 @@ void ApplyTargetOverflowIcon(HWND taskbarWindow,
     const auto color = mode == 1
         ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
         : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-    auto brush = icon.Foreground().try_as<SolidColorBrush>();
-    if (!brush || brush.Color().R != color.R || brush.Color().G != color.G || brush.Color().B != color.B)
+    const bool sharedTargetMatches = g_hasSynchronizedForegroundTarget &&
+        g_synchronizedForegroundTarget.A == color.A &&
+        g_synchronizedForegroundTarget.R == color.R &&
+        g_synchronizedForegroundTarget.G == color.G &&
+        g_synchronizedForegroundTarget.B == color.B;
+    if (sharedTargetMatches && g_synchronizedForegroundBrush)
+        icon.Foreground(g_synchronizedForegroundBrush);
+    else
         icon.Foreground(SolidColorBrush(color));
     Log(mode == 1 ? L"Hidden-icons chevron foreground set to white."
                   : L"Hidden-icons chevron foreground set to black.");
@@ -812,55 +866,50 @@ bool HasSavedForeground(const TextBlock& element) {
     return false;
 }
 
-void StopForegroundAnimation(const TextBlock& element) {
-    for (auto it = g_activeForegroundAnimations.begin(); it != g_activeForegroundAnimations.end();) {
-        auto animatedElement = it->element.get();
-        if (!animatedElement) {
-            it = g_activeForegroundAnimations.erase(it);
-            continue;
-        }
-        if (winrt::get_abi(animatedElement) == winrt::get_abi(element)) {
-            try { it->storyboard.Stop(); } catch (...) {}
-            it = g_activeForegroundAnimations.erase(it);
-        } else {
-            ++it;
-        }
+void StopForegroundAnimation(const TextBlock&) {
+    // Clock text and AdaptiveTextBlocks share one brush and one animation clock.
+    for (auto& active : g_activeForegroundAnimations) {
+        try { active.storyboard.Stop(); } catch (...) {}
     }
+    g_activeForegroundAnimations.clear();
+    g_hasSynchronizedForegroundTarget = false;
 }
 
 void AnimateForegroundColor(const TextBlock& text, const winrt::Windows::UI::Color& targetColor) {
-    auto currentBrush = text.Foreground().try_as<SolidColorBrush>();
-    if (!currentBrush) {
-        text.Foreground(SolidColorBrush(targetColor));
+    const bool sameTarget = g_hasSynchronizedForegroundTarget &&
+        g_synchronizedForegroundTarget.A == targetColor.A &&
+        g_synchronizedForegroundTarget.R == targetColor.R &&
+        g_synchronizedForegroundTarget.G == targetColor.G &&
+        g_synchronizedForegroundTarget.B == targetColor.B;
+    if (sameTarget && g_synchronizedForegroundBrush) {
+        auto current = text.Foreground();
+        if (!current || winrt::get_abi(current) != winrt::get_abi(g_synchronizedForegroundBrush))
+            text.Foreground(g_synchronizedForegroundBrush);
         return;
     }
-
-    const auto startColor = currentBrush.Color();
-    const bool alreadyCorrect =
-        startColor.A == targetColor.A &&
-        startColor.R == targetColor.R &&
-        startColor.G == targetColor.G &&
+    auto currentBrush = text.Foreground().try_as<SolidColorBrush>();
+    const auto startColor = g_synchronizedForegroundBrush
+        ? g_synchronizedForegroundBrush.Color()
+        : (currentBrush ? currentBrush.Color() : targetColor);
+    const bool alreadyCorrect = startColor.A == targetColor.A &&
+        startColor.R == targetColor.R && startColor.G == targetColor.G &&
         startColor.B == targetColor.B;
-    if (alreadyCorrect) return;
-
-    // Replace any in-flight transition for this TextBlock before starting a
-    // short eased color interpolation. Keep the Storyboard alive in the
-    // adapter because Explorer's XAML animation clock is asynchronous.
     StopForegroundAnimation(text);
-    auto animatedBrush = SolidColorBrush(startColor);
-    text.Foreground(animatedBrush);
-
+    g_synchronizedForegroundBrush = SolidColorBrush(startColor);
+    g_synchronizedForegroundTarget = targetColor;
+    g_hasSynchronizedForegroundTarget = true;
+    text.Foreground(g_synchronizedForegroundBrush);
+    if (alreadyCorrect) return;
     ColorAnimation animation;
     animation.To(targetColor);
     animation.Duration(winrt::Windows::UI::Xaml::Duration{
-        winrt::Windows::Foundation::TimeSpan{ 800000 } }); // 80 ms
+        winrt::Windows::Foundation::TimeSpan{ 800000 } }); // one shared 80 ms transition
     CubicEase easing;
     easing.EasingMode(EasingMode::EaseInOut);
     animation.EasingFunction(easing);
-
     Storyboard storyboard;
     storyboard.Children().Append(animation);
-    Storyboard::SetTarget(animation, animatedBrush);
+    Storyboard::SetTarget(animation, g_synchronizedForegroundBrush);
     Storyboard::SetTargetProperty(animation, L"Color");
     storyboard.Begin();
     g_activeForegroundAnimations.push_back({ winrt::make_weak(text), storyboard });
@@ -1417,15 +1466,27 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
 
 } // namespace
 
+void CALLBACK DelayedTaskbarReprobe(HWND taskbar, UINT, UINT_PTR timerId, DWORD) {
+    KillTimer(taskbar, timerId);
+    DWORD processId = 0;
+    GetWindowThreadProcessId(taskbar, &processId);
+    if (processId != GetCurrentProcessId()) return;
+    wchar_t className[128]{};
+    GetClassNameW(taskbar, className, ARRAYSIZE(className));
+    const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+    ProbeTaskbar(taskbar, secondary,
+        static_cast<int>(InterlockedCompareExchange(&g_lastRequestedMode, 0, 0)),
+        ReadTrayIconTargetRects());
+}
+
 extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     int code, WPARAM wParam, LPARAM lParam) {
     if (code >= 0 && lParam) {
         const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
         static const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
-        static volatile LONG lastRequestedMode = 2;
         static ULONGLONG lastInteractionProbe = 0;
         if (probeMessage && call->message == probeMessage) {
-            InterlockedExchange(&lastRequestedMode, static_cast<LONG>(call->wParam));
+            InterlockedExchange(&g_lastRequestedMode, static_cast<LONG>(call->wParam));
             DWORD processId = 0;
             GetWindowThreadProcessId(call->hwnd, &processId);
             if (processId == GetCurrentProcessId()) {
@@ -1436,7 +1497,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                 ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam), targetRects);
             }
         } else if (probeMessage &&
-                   (call->message == WM_LBUTTONUP || call->message == WM_POINTERUP || call->message == WM_KEYUP)) {
+                   (call->message == WM_LBUTTONDOWN || call->message == WM_LBUTTONUP ||
+                    call->message == WM_POINTERDOWN || call->message == WM_POINTERUP ||
+                    call->message == WM_KEYUP)) {
             const ULONGLONG now = GetTickCount64();
             if (now - lastInteractionProbe >= 80) {
                 HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -1447,7 +1510,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                 if (root) {
                     lastInteractionProbe = now;
                     PostMessageW(root, probeMessage,
-                        static_cast<WPARAM>(InterlockedCompareExchange(&lastRequestedMode, 0, 0)), 0);
+                        static_cast<WPARAM>(InterlockedCompareExchange(&g_lastRequestedMode, 0, 0)), 0);
+                    SetTimer(root, 0x7F31, 140, DelayedTaskbarReprobe);
+                    SetTimer(root, 0x7F32, 360, DelayedTaskbarReprobe);
                 }
             }
         }
