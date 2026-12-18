@@ -606,7 +606,15 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
 
             if (include && className == L"SystemTray.AdaptiveTextBlock") {
                 auto text = framework.try_as<TextBlock>();
-                if (text) glyphs.push_back(winrt::make_weak(text));
+                if (text) {
+                    glyphs.push_back(winrt::make_weak(text));
+                    std::wstringstream diagnostic;
+                    diagnostic << L"Adaptive glyph candidate: name=\"" << name.c_str()
+                               << L"\" text=\"" << OneLineText(text.Text().c_str())
+                               << L"\" width=" << framework.ActualWidth()
+                               << L" height=" << framework.ActualHeight();
+                    Log(diagnostic.str());
+                }
                 return;
             }
         }
@@ -785,7 +793,8 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         }
         if (mode != 0) ApplyCachedTrayGlyphs(taskbarWindow, mode, changed);
         std::wstringstream summary;
-        summary << L"Clock text elements changed/restored: " << changed << L" mode=" << mode;
+        summary << L"Clock/glyph text elements changed/restored: " << changed
+                << L" mode=" << mode;
         Log(summary.str());
     } catch (const winrt::hresult_error& error) {
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
