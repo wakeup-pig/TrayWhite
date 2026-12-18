@@ -587,6 +587,19 @@ bool ApplyCachedClockText(HWND taskbarWindow, int mode, int& changed) {
 void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
                   : L"----- Primary taskbar XAML probe begin -----");
+
+    // Fast path: reuse live native clock TextBlocks before touching the
+    // build-specific taskbar interfaces or reacquiring the XamlRoot.
+    int cachedChanged = 0;
+    if (ApplyCachedClockText(taskbarWindow, mode, cachedChanged)) {
+        std::wstringstream cachedSummary;
+        cachedSummary << L"Cached clock text elements updated/restored: "
+                      << cachedChanged << L" mode=" << mode;
+        Log(cachedSummary.str());
+        Log(secondary ? L"----- Secondary taskbar XAML probe end (cached) -----"
+                      : L"----- Primary taskbar XAML probe end (cached) -----");
+        return;
+    }
     if (!traywhite::symbols::kAvailable) {
         Log(L"Probe refused: no build-matched symbol table was generated.");
         return;
@@ -669,10 +682,9 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
             return;
         }
         int changed = 0;
-        const bool usedCache = ApplyCachedClockText(taskbarWindow, mode, changed);
-        if (!usedCache) {
-            std::vector<winrt::weak_ref<TextBlock>> refreshedCache;
-            ApplyNamedClockText(content, 0, changed, mode, refreshedCache);
+        std::vector<winrt::weak_ref<TextBlock>> refreshedCache;
+        ApplyNamedClockText(content, 0, changed, mode, refreshedCache);
+        {
             std::lock_guard<std::mutex> cacheLock(g_clockTextElementsMutex);
             if (mode == 0) g_clockTextElements.erase(taskbarWindow);
             else g_clockTextElements[taskbarWindow] = std::move(refreshedCache);
