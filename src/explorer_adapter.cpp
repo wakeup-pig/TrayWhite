@@ -617,6 +617,23 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
                 }
                 return;
             }
+
+            // Third-party notification icons (including IME indicators) are
+            // commonly rendered as Image rather than AdaptiveTextBlock. Log
+            // candidates only; do not recolor unidentified images or touch
+            // their hit-testing/interaction surface.
+            if (include) {
+                auto image = framework.try_as<winrt::Windows::UI::Xaml::Controls::Image>();
+                if (image && image.Source()) {
+                    std::wstringstream diagnostic;
+                    diagnostic << L"Image icon candidate: name=\"" << name.c_str()
+                               << L"\" sourceType=\""
+                               << winrt::get_class_name(image.Source()).c_str()
+                               << L"\" width=" << framework.ActualWidth()
+                               << L" height=" << framework.ActualHeight();
+                    Log(diagnostic.str());
+                }
+            }
         }
 
         const int count = VisualTreeHelper::GetChildrenCount(element);
