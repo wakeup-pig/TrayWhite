@@ -164,6 +164,19 @@ bool IsSameImage(const winrt::weak_ref<Image>& weak, const Image& image) {
     return current && winrt::get_abi(current) == winrt::get_abi(image);
 }
 
+// Async WinRT continuations can outlive the WH_CALLWNDPROC hook. Pin this
+// small adapter in Explorer once image processing starts so an app exit cannot
+// unload code that an outstanding coroutine still needs.
+bool EnsureAdapterModulePinned() {
+    static const bool pinned = [] {
+        HMODULE module = nullptr;
+        return GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&EnsureAdapterModulePinned), &module) != FALSE;
+    }();
+    return pinned;
+}
+
 winrt::fire_and_forget BuildTintedTrayImageAsync(
     HWND taskbarWindow, int targetKind, winrt::weak_ref<Image> weakImage,
     ImageSource originalSource) {
@@ -173,6 +186,35 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
         RenderTargetBitmap rendered;
         co_await rendered.RenderAsync(image);
         auto pixelsBuffer = co_await rendered.GetPixelsAsync();
+
+        // The owning tray application may refresh its HICON while the async
+        // render is in flight. Never replace a newer source with a stale frame.
+        const auto liveSource = image.Source();
+        if (liveSource &&
+            winrt::get_abi(liveSource) != winrt::get_abi(originalSource)) {
+            ImageSource refreshedSource{ nullptr };
+            bool restart = false;
+            {
+                std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+                const auto key = std::make_pair(taskbarWindow, targetKind);
+                auto found = g_targetImageStates.find(key);
+                if (found != g_targetImageStates.end() &&
+                    IsSameImage(found->second.image, image)) {
+                    if (found->second.desiredMode == 0) {
+                        g_targetImageStates.erase(found);
+                    } else {
+                        refreshedSource = liveSource;
+                        found->second.original = refreshedSource;
+                        found->second.pending = true;
+                        restart = true;
+                    }
+                }
+            }
+            if (restart)
+                BuildTintedTrayImageAsync(taskbarWindow, targetKind, weakImage, refreshedSource);
+            co_return;
+        }
+
         const uint32_t width = rendered.PixelWidth();
         const uint32_t height = rendered.PixelHeight();
         if (width == 0 || height == 0 || pixelsBuffer.Length() < width * height * 4) {
@@ -316,7 +358,16 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
         WriteTintedPixels(cachedBitmap, cachedAlpha, mode);
         image.Source(cachedBitmap);
     } else if (startBuild) {
-        BuildTintedTrayImageAsync(taskbarWindow, targetKind, candidate, original);
+        if (EnsureAdapterModulePinned()) {
+            BuildTintedTrayImageAsync(taskbarWindow, targetKind, candidate, original);
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
+                const auto found = g_targetImageStates.find(std::make_pair(taskbarWindow, targetKind));
+                if (found != g_targetImageStates.end()) found->second.pending = false;
+            }
+            Log(L"Tray image recoloring skipped because the Explorer adapter could not be pinned safely.");
+        }
     }
 }
 

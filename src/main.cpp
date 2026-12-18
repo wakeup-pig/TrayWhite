@@ -772,7 +772,7 @@ TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
                 targets.flags |= 1;
             }
             if (validRect && !(targets.flags & 2) &&
-                (name.find(L"微信输入法") != std::wstring::npos ||
+                (name.find(L"\x5FAE\x4FE1\x8F93\x5165\x6CD5") != std::wstring::npos ||
                  name.find(L"wechat") != std::wstring::npos)) {
                 targets.weChat = rect;
                 targets.flags |= 2;
