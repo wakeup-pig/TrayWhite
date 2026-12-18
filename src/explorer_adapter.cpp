@@ -40,6 +40,10 @@ struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nul
 struct ActiveForegroundAnimation { winrt::weak_ref<TextBlock> element; Storyboard storyboard{ nullptr }; };
 std::vector<SavedForeground> g_savedForegrounds;
 std::vector<ActiveForegroundAnimation> g_activeForegroundAnimations;
+// Cache the two native clock TextBlocks so subsequent color changes avoid a
+// full XAML visual-tree walk. Weak references let Explorer discard/recreate
+// taskbar elements without retaining stale UI objects.
+std::vector<winrt::weak_ref<TextBlock>> g_clockTextElements;
 std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
@@ -470,6 +474,17 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
                 auto text = framework.try_as<TextBlock>();
                 if (text) {
                     std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
+                    if (mode != 0) {
+                        bool alreadyCached = false;
+                        for (const auto& cached : g_clockTextElements) {
+                            auto existing = cached.get();
+                            if (existing && winrt::get_abi(existing) == winrt::get_abi(text)) {
+                                alreadyCached = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyCached) g_clockTextElements.push_back(winrt::make_weak(text));
+                    }
                     if (mode == 0) {
                         StopForegroundAnimation(text);
                         for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
@@ -510,6 +525,52 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
         Log(L"Clock text color operation raised an exception.");
     }
 }
+bool ApplyCachedClockText(int mode, int& changed) {
+    std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
+    if (g_clockTextElements.size() != 2) return false;
+
+    std::vector<TextBlock> elements;
+    elements.reserve(g_clockTextElements.size());
+    for (const auto& cached : g_clockTextElements) {
+        auto element = cached.get();
+        if (!element) {
+            g_clockTextElements.clear();
+            return false;
+        }
+        elements.push_back(element);
+    }
+
+    for (const auto& text : elements) {
+        if (mode == 0) {
+            StopForegroundAnimation(text);
+            for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
+                auto savedElement = it->element.get();
+                if (!savedElement) {
+                    it = g_savedForegrounds.erase(it);
+                    continue;
+                }
+                if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
+                    savedElement.Foreground(it->original);
+                    it = g_savedForegrounds.erase(it);
+                    ++changed;
+                } else {
+                    ++it;
+                }
+            }
+        } else {
+            if (!HasSavedForeground(text))
+                g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
+            const winrt::Windows::UI::Color color = mode == 1
+                ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+                : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+            AnimateForegroundColor(text, color);
+            ++changed;
+        }
+    }
+    if (mode == 0) g_clockTextElements.clear();
+    return true;
+}
+
 void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
                   : L"----- Primary taskbar XAML probe begin -----");
@@ -595,7 +656,12 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
             return;
         }
         int changed = 0;
-        ApplyNamedClockText(content, 0, changed, mode);
+        const bool usedCache = ApplyCachedClockText(mode, changed);
+        if (!usedCache) {
+            if (mode == 0) g_clockTextElements.clear();
+            ApplyNamedClockText(content, 0, changed, mode);
+            if (mode == 0) g_clockTextElements.clear();
+        }
         std::wstringstream summary;
         summary << L"Clock text elements changed/restored: " << changed << L" mode=" << mode;
         Log(summary.str());
