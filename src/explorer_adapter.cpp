@@ -122,12 +122,17 @@ TrayIconTargetRects ReadTrayIconTargetRects() {
     return result;
 }
 
-bool RectsMatch(const RECT& a, const RECT& b) {
-    constexpr LONG tolerance = 3;
-    return std::abs(a.left - b.left) <= tolerance &&
-           std::abs(a.top - b.top) <= tolerance &&
-           std::abs(a.right - b.right) <= tolerance &&
-           std::abs(a.bottom - b.bottom) <= tolerance;
+// UIA exposes the full tray-button hit target (typically 32x48 px), while
+// the XAML Image is only the centered glyph (typically 16x16 px). Comparing
+// all four edges made a valid icon impossible to match. Associate by the
+// image center falling inside the UIA button rectangle instead.
+bool ImageCenterInsideTarget(const RECT& image, const RECT& target) {
+    if (image.right <= image.left || image.bottom <= image.top ||
+        target.right <= target.left || target.bottom <= target.top) return false;
+    const LONG centerX = image.left + (image.right - image.left) / 2;
+    const LONG centerY = image.top + (image.bottom - image.top) / 2;
+    return centerX >= target.left && centerX < target.right &&
+           centerY >= target.top && centerY < target.bottom;
 }
 
 struct TargetImageState {
@@ -217,6 +222,13 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
 
         const uint32_t width = rendered.PixelWidth();
         const uint32_t height = rendered.PixelHeight();
+        {
+            std::wstringstream line;
+            line << L"Tray image render completed; kind=" << targetKind
+                 << L" size=" << width << L"x" << height
+                 << L" bufferBytes=" << pixelsBuffer.Length();
+            Log(line.str());
+        }
         const size_t pixelBytes = static_cast<size_t>(width) * height * 4;
         if (width == 0 || height == 0 || pixelsBuffer.Length() < pixelBytes) {
             throw winrt::hresult_error(E_FAIL, L"Rendered tray image returned an empty pixel buffer.");
@@ -258,8 +270,8 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
         }
         image.Source(tinted);
         Log(targetKind == 1
-            ? L"EarTrumpet tray image converted to a monochrome alpha mask."
-            : L"WeChat input tray image converted to a monochrome alpha mask.");
+            ? L"EarTrumpet tray image source replaced with tinted WriteableBitmap."
+            : L"WeChat input tray image source replaced with tinted WriteableBitmap.");
     } catch (const winrt::hresult_error& error) {
         {
             std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
@@ -283,7 +295,19 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
 void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
                           const winrt::weak_ref<Image>& candidate, int mode) {
     auto image = candidate.get();
-    if (!image) return;
+    if (!image) {
+        Log(targetKind == 1
+            ? L"EarTrumpet recolor skipped: no matched XAML Image candidate."
+            : L"WeChat recolor skipped: no matched XAML Image candidate.");
+        return;
+    }
+    {
+        std::wstringstream line;
+        line << L"Applying tray image recolor; kind=" << targetKind
+             << L" mode=" << mode << L" sourceType="
+             << winrt::get_class_name(image.Source()).c_str();
+        Log(line.str());
+    }
 
     Image oldImage{ nullptr };
     ImageSource oldOriginal{ nullptr };
@@ -359,6 +383,9 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
         WriteTintedPixels(cachedBitmap, cachedAlpha, mode);
         image.Source(cachedBitmap);
     } else if (startBuild) {
+        Log(targetKind == 1
+            ? L"EarTrumpet image tint render queued."
+            : L"WeChat image tint render queued.");
         if (EnsureAdapterModulePinned()) {
             BuildTintedTrayImageAsync(taskbarWindow, targetKind, candidate, original);
         } else {
@@ -1002,12 +1029,12 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                             static_cast<LONG>(std::lround(right)),
                             static_cast<LONG>(std::lround(bottom)) };
                         if ((targetRects.flags & 1) &&
-                            RectsMatch(imageRect, targetRects.earTrumpet)) {
+                            ImageCenterInsideTarget(imageRect, targetRects.earTrumpet)) {
                             earTrumpetCandidate = winrt::make_weak(image);
                             Log(L"Matched EarTrumpet UIA rectangle to its exact XAML Image.");
                         }
                         if ((targetRects.flags & 2) &&
-                            RectsMatch(imageRect, targetRects.weChat)) {
+                            ImageCenterInsideTarget(imageRect, targetRects.weChat)) {
                             weChatCandidate = winrt::make_weak(image);
                             Log(L"Matched WeChat input UIA rectangle to its exact XAML Image.");
                         }
@@ -1200,10 +1227,26 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode,
         CollectTaskbarGlyphs(content, content, taskbarWindow, 0, false,
                              refreshedGlyphs, imageCandidatesLogged, nodesVisited,
                              targetRects, earTrumpetCandidate, weChatCandidate);
-        if (targetRects.flags & 1)
+        if (targetRects.flags & 1) {
+            if (!earTrumpetCandidate.get()) {
+                std::wstringstream line;
+                line << L"EarTrumpet target found by UIA but no XAML Image center matched its button rect=("
+                     << targetRects.earTrumpet.left << L"," << targetRects.earTrumpet.top << L","
+                     << targetRects.earTrumpet.right << L"," << targetRects.earTrumpet.bottom << L").";
+                Log(line.str());
+            }
             ApplyTargetTrayImage(taskbarWindow, 1, earTrumpetCandidate, mode);
-        if (targetRects.flags & 2)
+        }
+        if (targetRects.flags & 2) {
+            if (!weChatCandidate.get()) {
+                std::wstringstream line;
+                line << L"WeChat target found by UIA but no XAML Image center matched its button rect=("
+                     << targetRects.weChat.left << L"," << targetRects.weChat.top << L","
+                     << targetRects.weChat.right << L"," << targetRects.weChat.bottom << L").";
+                Log(line.str());
+            }
             ApplyTargetTrayImage(taskbarWindow, 2, weChatCandidate, mode);
+        }
         {
             std::wstringstream diagnostic;
             diagnostic << L"Taskbar visual-tree scan complete: nodes=" << nodesVisited
