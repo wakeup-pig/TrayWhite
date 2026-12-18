@@ -585,21 +585,12 @@ bool ApplyCachedClockText(HWND taskbarWindow, int mode, int& changed) {
 }
 
 void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
-    Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
-                  : L"----- Primary taskbar XAML probe begin -----");
-
     // Fast path: reuse live native clock TextBlocks before touching the
     // build-specific taskbar interfaces or reacquiring the XamlRoot.
+    // Avoid disk logging here: this runs on Explorer's UI thread for every
+    // color transition, so synchronous file I/O would add visible latency.
     int cachedChanged = 0;
-    if (ApplyCachedClockText(taskbarWindow, mode, cachedChanged)) {
-        std::wstringstream cachedSummary;
-        cachedSummary << L"Cached clock text elements updated/restored: "
-                      << cachedChanged << L" mode=" << mode;
-        Log(cachedSummary.str());
-        Log(secondary ? L"----- Secondary taskbar XAML probe end (cached) -----"
-                      : L"----- Primary taskbar XAML probe end (cached) -----");
-        return;
-    }
+    if (ApplyCachedClockText(taskbarWindow, mode, cachedChanged)) return;
     if (!traywhite::symbols::kAvailable) {
         Log(L"Probe refused: no build-matched symbol table was generated.");
         return;

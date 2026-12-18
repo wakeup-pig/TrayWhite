@@ -29,7 +29,6 @@ Mode g_mode = Mode::Auto;
 HWND g_hwnd = nullptr;
 UINT g_taskbarCreatedMessage = 0;
 NOTIFYICONDATAW g_nid{};
-double g_lastLoggedLuma = -1.0;
 Mode g_autoContrastMode = Mode::White;
 bool g_autoInitialized = false;
 ULONGLONG g_lastApplyTick = 0;
@@ -732,7 +731,6 @@ bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
         Log(line.str());
         return false;
     }
-    Log(L"Explorer clock color command completed; inspect adapter entries in traywhite.log.");
     return true;
 }
 
@@ -863,13 +861,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         const double value = SampleTaskbarLuma();
-        if (value >= 0.0 &&
-            (g_lastLoggedLuma < 0.0 || std::abs(value - g_lastLoggedLuma) >= 0.015)) {
-            wchar_t line[120]{};
-            swprintf_s(line, L"Taskbar background median luminance: %.3f", value);
-            Log(line);
-            g_lastLoggedLuma = value;
-        }
         if (g_mode == Mode::Auto && value >= 0.0) {
             const Mode previous = g_autoContrastMode;
             UpdateAutoContrastMode(value);
