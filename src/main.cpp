@@ -749,14 +749,14 @@ int EffectiveColorMode() {
 }
 
 void ApplyCurrentModeToTaskbars() {
-    const Mode effective = g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
+    const Mode effective = g_mode == Mode::Auto ? AutoContrastModeSnapshot() : g_mode;
     ProbeAllTaskbarXaml(effective == Mode::White ? 1 : 2);
     g_lastAppliedMode = effective;
     g_lastApplyTick = GetTickCount64();
 }
 
 void ApplyCurrentModeIfNeeded() {
-    const Mode effective = g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
+    const Mode effective = g_mode == Mode::Auto ? AutoContrastModeSnapshot() : g_mode;
     const ULONGLONG now = GetTickCount64();
     // Contrast is sampled frequently, but Explorer only needs a command when
     // the selected color changes or as a low-frequency recovery refresh.
