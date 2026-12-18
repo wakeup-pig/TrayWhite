@@ -744,7 +744,7 @@ void ProbeAllTaskbarXaml(int colorMode) {
 }
 
 int EffectiveColorMode() {
-    const Mode selected = g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
+    const Mode selected = g_mode == Mode::Auto ? AutoContrastModeSnapshot() : g_mode;
     return selected == Mode::White ? 1 : 2;
 }
 
@@ -847,8 +847,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite - experimental clock text coloring", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
-        g_timerResolutionActive = (timeBeginPeriod(1) == TIMERR_NOERROR);
-        SetTimer(hwnd, kTimer, 10, nullptr);
+        StartContrastSampler();
+        SetTimer(hwnd, kTimer, 1000, nullptr);
         SetStartup(true);
         wchar_t executablePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
@@ -859,20 +859,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Log(startup.str());
         return 0;
     }
-    case WM_TIMER: {
-        const double value = SampleTaskbarLuma();
-        if (g_mode == Mode::Auto && value >= 0.0) {
-            const Mode previous = g_autoContrastMode;
-            UpdateAutoContrastMode(value);
-            if (g_autoContrastMode != previous) {
-                Log(std::wstring(L"Auto contrast target changed to: ") +
-                    (g_autoContrastMode == Mode::White ? L"White" : L"Black") +
-                    L" after stability confirmation.");
-            }
-        }
+    case WM_TIMER:
         ApplyCurrentModeIfNeeded();
         return 0;
-    }
+    case WM_AUTO_MODE_CHANGED:
+        if (g_mode == Mode::Auto) {
+            const Mode current = AutoContrastModeSnapshot();
+            Log(std::wstring(L"Auto contrast target changed to: ") +
+                (current == Mode::White ? L"White" : L"Black") + L".");
+            ApplyCurrentModeIfNeeded();
+        }
+        return 0;
     case WM_TRAY:
         if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) ShowMenu(hwnd);
         else if (lp == WM_LBUTTONDBLCLK) ShowWindow(hwnd, SW_SHOW);
@@ -884,10 +881,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ProbeAllTaskbarXaml(0);
         ReleaseExplorerHooks();
         KillTimer(hwnd, kTimer);
-        if (g_timerResolutionActive) {
-            timeEndPeriod(1);
-            g_timerResolutionActive = false;
-        }
+        StopContrastSampler();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         return 0;
