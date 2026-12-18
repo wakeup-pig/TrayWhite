@@ -604,7 +604,8 @@ std::wstring DescribeElementPath(UIElement element) {
     return path;
 }
 
-void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystemGlyphArea,
+void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent,
+                          HWND taskbarWindow, int depth, bool insideSystemGlyphArea,
                           std::vector<winrt::weak_ref<TextBlock>>& glyphs,
                           int& imageCandidatesLogged, int& nodesVisited) {
     // Bound traversal independently from the number of native text glyphs.
@@ -654,6 +655,29 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
                            << L"\" width=" << imageWidth
                            << L" height=" << imageHeight
                            << L" opacity=" << framework.Opacity();
+                // Record the image's position in physical desktop coordinates.
+                // This lets us correlate a specific XAML Image with the UIA
+                // bounding rectangle/name of its tray button without guessing
+                // from enumeration order. TransformToVisual returns XAML
+                // logical coordinates; RasterizationScale converts to pixels.
+                try {
+                    const auto xamlRoot = rootContent.XamlRoot();
+                    const double scale = xamlRoot ? xamlRoot.RasterizationScale() : 1.0;
+                    const auto transform = element.TransformToVisual(rootContent);
+                    const auto point = transform.TransformPoint(
+                        winrt::Windows::Foundation::Point{ 0.0f, 0.0f });
+                    RECT taskbarRect{};
+                    if (GetWindowRect(taskbarWindow, &taskbarRect)) {
+                        const double left = taskbarRect.left + point.X * scale;
+                        const double top = taskbarRect.top + point.Y * scale;
+                        diagnostic << L" screenRect=(" << left << L"," << top
+                                   << L"," << left + imageWidth * scale
+                                   << L"," << top + imageHeight * scale
+                                   << L") rasterizationScale=" << scale;
+                    }
+                } catch (...) {
+                    diagnostic << L" screenRect=<transform-unavailable>";
+                }
                 Log(diagnostic.str());
                 ++imageCandidatesLogged;
             }
@@ -662,7 +686,8 @@ void CollectTaskbarGlyphs(const UIElement& element, int depth, bool insideSystem
         const int count = VisualTreeHelper::GetChildrenCount(element);
         for (int i = 0; i < count && nodesVisited < 4096; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
-            if (child) CollectTaskbarGlyphs(child, depth + 1, include, glyphs,
+            if (child) CollectTaskbarGlyphs(child, rootContent, taskbarWindow,
+                                             depth + 1, include, glyphs,
                                              imageCandidatesLogged, nodesVisited);
         }
     } catch (...) {
@@ -828,8 +853,8 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         std::vector<winrt::weak_ref<TextBlock>> refreshedGlyphs;
         int imageCandidatesLogged = 0;
         int nodesVisited = 0;
-        CollectTaskbarGlyphs(content, 0, false, refreshedGlyphs,
-                             imageCandidatesLogged, nodesVisited);
+        CollectTaskbarGlyphs(content, content, taskbarWindow, 0, false,
+                             refreshedGlyphs, imageCandidatesLogged, nodesVisited);
         {
             std::wstringstream diagnostic;
             diagnostic << L"Taskbar visual-tree scan complete: nodes=" << nodesVisited
