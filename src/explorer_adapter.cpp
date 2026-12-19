@@ -50,8 +50,37 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
+constexpr wchar_t kCleanupMessageName[] = L"TrayWhite.ExplorerAdapter.Cleanup.v1";
 constexpr UINT_PTR kEarTrumpetRefreshTimer = 0x54575250;
 VOID CALLBACK EarTrumpetRefreshTimerProc(HWND hwnd, UINT message, UINT_PTR timerId, DWORD time);
+volatile LONG g_adapterShuttingDown = 0;
+volatile LONG g_pendingImageOperations = 0;
+volatile LONG g_modulePinScheduled = 0;
+HMODULE g_pinnedModule = nullptr;
+ULONGLONG g_lastEarTrumpetWheelTick = 0;
+
+DWORD WINAPI DeferredModuleReleaseThread(void* parameter) {
+    HMODULE module = static_cast<HMODULE>(parameter);
+    Sleep(750);
+    if (module) FreeLibraryAndExitThread(module, 0);
+    return 0;
+}
+void MaybeReleaseModulePin() {
+    if (!InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0) ||
+        InterlockedCompareExchange(&g_pendingImageOperations, 0, 0) != 0 ||
+        !g_pinnedModule) return;
+    if (InterlockedCompareExchange(&g_modulePinScheduled, 1, 0) != 0) return;
+    HANDLE worker = CreateThread(nullptr, 0, DeferredModuleReleaseThread, g_pinnedModule, 0, nullptr);
+    if (worker) CloseHandle(worker);
+    else InterlockedExchange(&g_modulePinScheduled, 0);
+}
+struct AsyncImageOperation {
+    AsyncImageOperation() { InterlockedIncrement(&g_pendingImageOperations); }
+    ~AsyncImageOperation() {
+        InterlockedDecrement(&g_pendingImageOperations);
+        MaybeReleaseModulePin();
+    }
+};
 
 struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
 int g_nativeTrayMode = 2;
@@ -69,6 +98,11 @@ struct EarTrumpetLayoutObserver {
     std::int64_t nameChangedToken = 0;
 };
 std::vector<EarTrumpetLayoutObserver> g_earTrumpetLayoutObservers;
+struct EarTrumpetWheelObserver {
+    winrt::weak_ref<FrameworkElement> element;
+    winrt::event_token token{};
+};
+std::vector<EarTrumpetWheelObserver> g_earTrumpetWheelObservers;
 std::vector<SavedForeground> g_savedForegrounds;
 std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
@@ -559,6 +593,8 @@ bool GetBufferBytes(const winrt::Windows::Storage::Streams::IBuffer& buffer,
 
 winrt::fire_and_forget RecolorEarTrumpetImageAsync(
     winrt::weak_ref<Image> weakImage, int requestedMode, std::uint64_t requestedGeneration) {
+    AsyncImageOperation operation;
+    if (InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0)) co_return;
     auto image = weakImage.get();
     if (!image) co_return;
 
@@ -643,6 +679,7 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
 }
 
 void ApplyEarTrumpetImage(const Image& image, int mode) {
+    if (InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0) && mode != 0) return;
     auto saved = FindSavedImageSource(image);
     if (!saved) {
         g_savedImageSources.push_back(
@@ -1023,6 +1060,8 @@ void EnsureIconForegroundObserver(const IconElement& icon) {
 }
 
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element);
+void RegisterEarTrumpetWheelObserver(const FrameworkElement& element);
+void ScheduleEarTrumpetDelayedRefresh();
 
 // This deliberately targets only native volume/network glyphs, the native
 // language text indicator, and the explicitly named EarTrumpet notification
@@ -1101,18 +1140,20 @@ void ApplyNativeTrayElementsRecursive(
                 nextEarTrumpet = true;
                 RegisterEarTrumpetLayoutObserver(framework);
             }
+            if (!nextWeChat && nextEarTrumpet)
+                RegisterEarTrumpetWheelObserver(framework);
 
             // EarTrumpet registers a notification-area image icon. Its visible
             // pixels are rendered by SystemTray.ImageIconContent > Grid > Image,
             // so changing Foreground on a parent Control cannot recolor it.
             // Rebuild only the identified EarTrumpet Image as a monochrome
             // WriteableBitmap while preserving the original alpha mask.
-            if (!nextWeChat && nextLanguageImage) {
+            if (!nextWeChat && (nextLanguageImage || nextLanguageText)) {
                 auto image = framework.try_as<Image>();
                 if (image) {
                     ApplyEarTrumpetImage(image, mode);
                     ++changed;
-                    Log(L"Windows LanguageImageIconContent image recolor applied.");
+                    Log(L"Windows language indicator Image source recolor/restore applied.");
                 }
             }
 
@@ -1213,8 +1254,10 @@ void ApplyNativeTrayElementsRecursive(
 void ScheduleEarTrumpetDelayedRefresh() {
     if (g_nativeTrayMode == 0) return;
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (taskbar)
-        SetTimer(taskbar, kEarTrumpetRefreshTimer, 100, EarTrumpetRefreshTimerProc);
+    if (!taskbar) return;
+    SetTimer(taskbar, kEarTrumpetRefreshTimer, 70, EarTrumpetRefreshTimerProc);
+    SetTimer(taskbar, kEarTrumpetRefreshTimer + 1, 190, EarTrumpetRefreshTimerProc);
+    SetTimer(taskbar, kEarTrumpetRefreshTimer + 2, 420, EarTrumpetRefreshTimerProc);
 }
 
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
@@ -1253,14 +1296,7 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
                     false, false, false, true, false, false, changed);
             }
         });
-    // EarTrumpet can update its shell HICON without replacing Image.Source.
-    // Listen for wheel input and accessible-name updates on this identified icon.
-    const auto wheelToken = element.PointerWheelChanged(
-        [refreshSubtree](const winrt::Windows::Foundation::IInspectable&,
-                         const winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs&) {
-            refreshSubtree();
-            ScheduleEarTrumpetDelayedRefresh();
-        });
+    const winrt::event_token wheelToken{};
     const auto nameChangedToken = element.RegisterPropertyChangedCallback(
         winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty(),
         [refreshSubtree](const DependencyObject&, const DependencyProperty&) {
@@ -1271,9 +1307,39 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
         { weak, token, wheelToken, nameChangedToken });
 }
 
+void RegisterEarTrumpetWheelObserver(const FrameworkElement& element) {
+    for (auto it = g_earTrumpetWheelObservers.begin();
+         it != g_earTrumpetWheelObservers.end();) {
+        auto existing = it->element.get();
+        if (!existing) {
+            it = g_earTrumpetWheelObservers.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(existing) == winrt::get_abi(element)) return;
+        ++it;
+    }
+    const auto weak = winrt::make_weak(element);
+    const auto token = element.PointerWheelChanged(
+        [weak](const winrt::Windows::Foundation::IInspectable&,
+               const winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs&) {
+            if (g_nativeTrayMode == 0) return;
+            const ULONGLONG now = GetTickCount64();
+            if (now - g_lastEarTrumpetWheelTick < 45) return;
+            g_lastEarTrumpetWheelTick = now;
+            if (auto root = weak.get()) {
+                int changed = 0;
+                ApplyNativeTrayElementsRecursive(
+                    root, 0, g_nativeTrayMode,
+                    false, false, false, true, false, false, changed);
+            }
+            ScheduleEarTrumpetDelayedRefresh();
+        });
+    g_earTrumpetWheelObservers.push_back({ weak, token });
+}
+
 void ApplyImeStatusRecursive(
     const UIElement& element, int depth, bool inWeChat, bool inLanguageText,
-    int mode, int& visited, int& matched) {
+    bool inLanguageImage, int mode, int& visited, int& matched) {
     // Dedicated pass: earlier tray nodes cannot consume a shared change budget
     // and prevent the language glyph from being reached.
     if (depth > 40 || visited >= 12000) return;
@@ -1282,6 +1348,7 @@ void ApplyImeStatusRecursive(
         auto framework = element.try_as<FrameworkElement>();
         bool nextWeChat = inWeChat;
         bool nextLanguageText = inLanguageText;
+        bool nextLanguageImage = inLanguageImage;
         if (framework) {
             const auto name = framework.Name();
             const std::wstring frameworkName(name.c_str());
@@ -1289,6 +1356,8 @@ void ApplyImeStatusRecursive(
             if (className == L"SystemTray.LanguageTextIconContent" ||
                 frameworkName == L"LanguageInnerTextBlock")
                 nextLanguageText = true;
+            if (className == L"SystemTray.LanguageImageIconContent")
+                nextLanguageImage = true;
             std::wstring accessibleName;
             try {
                 accessibleName = winrt::Windows::UI::Xaml::Automation::
@@ -1323,6 +1392,12 @@ void ApplyImeStatusRecursive(
                     ++matched;
                     Log(L"Dedicated IME pass applied IconElement foreground.");
                 }
+                auto image = framework.try_as<Image>();
+                if (image && (nextLanguageText || nextLanguageImage)) {
+                    ApplyEarTrumpetImage(image, mode);
+                    ++matched;
+                    Log(L"Dedicated IME pass applied language Image source color/restore.");
+                }
             }
         }
         const int count = VisualTreeHelper::GetChildrenCount(element);
@@ -1330,7 +1405,7 @@ void ApplyImeStatusRecursive(
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child)
                 ApplyImeStatusRecursive(child, depth + 1, nextWeChat, nextLanguageText,
-                                        mode, visited, matched);
+                                        nextLanguageImage, mode, visited, matched);
         }
     } catch (const winrt::hresult_error& error) {
         std::wstringstream line;
@@ -1345,7 +1420,7 @@ void ApplyImeStatusRecursive(
 void ApplyImeStatus(const UIElement& root, int mode) {
     int visited = 0;
     int matched = 0;
-    ApplyImeStatusRecursive(root, 0, false, false, mode, visited, matched);
+    ApplyImeStatusRecursive(root, 0, false, false, false, mode, visited, matched);
     std::wstringstream line;
     line << L"Dedicated IME pass finished: visited=" << visited
          << " matched=" << matched << " mode=" << mode;
@@ -1469,6 +1544,101 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
                   : L"----- Primary taskbar XAML probe end -----");
 }
 
+void CleanupAdapterCallbacks(HWND taskbarWindow) {
+    InterlockedExchange(&g_adapterShuttingDown, 1);
+    g_nativeTrayMode = 0;
+
+    if (taskbarWindow && IsWindow(taskbarWindow)) {
+        KillTimer(taskbarWindow, kEarTrumpetRefreshTimer);
+        KillTimer(taskbarWindow, kEarTrumpetRefreshTimer + 1);
+        KillTimer(taskbarWindow, kEarTrumpetRefreshTimer + 2);
+    }
+
+    for (auto& observer : g_imeForegroundObservers) {
+        if (auto element = observer.element.get()) {
+            try { element.UnregisterPropertyChangedCallback(TextBlock::ForegroundProperty(), observer.token); } catch (...) {}
+        }
+    }
+    g_imeForegroundObservers.clear();
+
+    for (auto& observer : g_controlForegroundObservers) {
+        if (auto element = observer.element.get()) {
+            try { element.UnregisterPropertyChangedCallback(Control::ForegroundProperty(), observer.token); } catch (...) {}
+        }
+    }
+    g_controlForegroundObservers.clear();
+
+    for (auto& observer : g_iconForegroundObservers) {
+        if (auto element = observer.element.get()) {
+            try { element.UnregisterPropertyChangedCallback(IconElement::ForegroundProperty(), observer.token); } catch (...) {}
+        }
+    }
+    g_iconForegroundObservers.clear();
+
+    for (auto& observer : g_earTrumpetLayoutObservers) {
+        if (auto element = observer.element.get()) {
+            try { element.LayoutUpdated(observer.token); } catch (...) {}
+            if (observer.wheelToken.value) {
+                try { element.PointerWheelChanged(observer.wheelToken); } catch (...) {}
+            }
+            if (observer.nameChangedToken) {
+                try {
+                    element.UnregisterPropertyChangedCallback(
+                        winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty(),
+                        observer.nameChangedToken);
+                } catch (...) {}
+            }
+        }
+    }
+    g_earTrumpetLayoutObservers.clear();
+
+    for (auto& observer : g_earTrumpetWheelObservers) {
+        if (auto element = observer.element.get()) {
+            try { element.PointerWheelChanged(observer.token); } catch (...) {}
+        }
+    }
+    g_earTrumpetWheelObservers.clear();
+
+    for (auto& saved : g_savedImageSources) {
+        if (auto image = saved.element.get()) {
+            try {
+                if (saved.sourceChangedToken)
+                    image.UnregisterPropertyChangedCallback(Image::SourceProperty(), saved.sourceChangedToken);
+                if (saved.imageOpenedRegistered)
+                    image.ImageOpened(saved.imageOpenedToken);
+                const auto current = image.Source();
+                const auto currentId = current ? winrt::get_abi(current) : nullptr;
+                const auto originalId = saved.original ? winrt::get_abi(saved.original) : nullptr;
+                if (currentId != originalId && saved.original)
+                    image.Source(saved.original);
+            } catch (...) {}
+        }
+    }
+    g_savedImageSources.clear();
+
+    {
+        std::lock_guard<std::mutex> lock(g_savedForegroundsMutex);
+        for (auto& saved : g_savedForegrounds)
+            if (auto element = saved.element.get()) { try { element.Foreground(saved.original); } catch (...) {} }
+        g_savedForegrounds.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_savedControlForegroundsMutex);
+        for (auto& saved : g_savedControlForegrounds)
+            if (auto element = saved.element.get()) { try { element.Foreground(saved.original); } catch (...) {} }
+        g_savedControlForegrounds.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_savedIconForegroundsMutex);
+        for (auto& saved : g_savedIconForegrounds)
+            if (auto element = saved.element.get()) { try { element.Foreground(saved.original); } catch (...) {} }
+        g_savedIconForegrounds.clear();
+    }
+
+    Log(L"Cleanup command completed: XAML callbacks removed and original tray properties restored.");
+    MaybeReleaseModulePin();
+}
+
 VOID CALLBACK EarTrumpetRefreshTimerProc(
     HWND hwnd, UINT, UINT_PTR timerId, DWORD) {
     KillTimer(hwnd, timerId);
@@ -1485,32 +1655,34 @@ VOID CALLBACK EarTrumpetRefreshTimerProc(
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     int code, WPARAM wParam, LPARAM lParam) {
-    // XAML controls retain delegates registered by this DLL (Foreground,
-    // ImageOpened and LayoutUpdated). Unhooking alone does not unregister those
-    // delegates. Keep one module reference in Explorer so their targets can
-    // never become dangling function pointers when TrayWhite exits.
-    // The reference is intentionally released by Windows when Explorer exits.
-    static volatile LONG modulePinned = 0;
-    if (InterlockedCompareExchange(&modulePinned, 1, 0) == 0) {
+    // Keep a temporary module reference only while callbacks or async image
+    // renders may still be executing. Cleanup removes every delegate first,
+    // then a deferred worker releases this reference after the hook unwinds.
+    if (!g_pinnedModule) {
         HMODULE pinnedModule = nullptr;
-        if (!GetModuleHandleExW(
+        if (GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(&TrayWhiteExplorerHook),
-                &pinnedModule)) {
-            InterlockedExchange(&modulePinned, 0);
-        }
+                &pinnedModule)) g_pinnedModule = pinnedModule;
     }
     if (code >= 0 && lParam) {
         const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
         static const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
-        if (probeMessage && call->message == probeMessage) {
+        static const UINT cleanupMessage = RegisterWindowMessageW(kCleanupMessageName);
+        if ((probeMessage && call->message == probeMessage) ||
+            (cleanupMessage && call->message == cleanupMessage)) {
             DWORD processId = 0;
             GetWindowThreadProcessId(call->hwnd, &processId);
             if (processId == GetCurrentProcessId()) {
                 wchar_t className[128]{};
                 GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
                 const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
-                ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
+                if (cleanupMessage && call->message == cleanupMessage) {
+                    ProbeTaskbar(call->hwnd, secondary, 0);
+                    CleanupAdapterCallbacks(call->hwnd);
+                } else {
+                    ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
+                }
             }
         }
     }
