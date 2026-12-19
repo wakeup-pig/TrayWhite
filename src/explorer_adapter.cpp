@@ -18,6 +18,7 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -62,6 +63,8 @@ std::vector<ImeForegroundObserver> g_imeForegroundObservers;
 struct EarTrumpetLayoutObserver {
     winrt::weak_ref<FrameworkElement> element;
     winrt::event_token token{};
+    winrt::event_token wheelToken{};
+    std::int64_t nameChangedToken = 0;
 };
 std::vector<EarTrumpetLayoutObserver> g_earTrumpetLayoutObservers;
 std::vector<SavedForeground> g_savedForegrounds;
@@ -1024,13 +1027,14 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element);
 // icon. WeChat is excluded by its accessible name before descending.
 void ApplyNativeTrayElementsRecursive(
     const UIElement& element, int depth, int mode,
-    bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
-    bool inChevron, bool inWeChat, int& changed) {
+    bool inControlCenter, bool inLanguageText, bool inLanguageImage,
+    bool inEarTrumpet, bool inChevron, bool inWeChat, int& changed) {
     if (depth > 30) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
         bool nextControlCenter = inControlCenter;
         bool nextLanguageText = inLanguageText;
+        bool nextLanguageImage = inLanguageImage;
         bool nextEarTrumpet = inEarTrumpet;
         bool nextChevron = inChevron;
         bool nextWeChat = inWeChat;
@@ -1045,6 +1049,8 @@ void ApplyNativeTrayElementsRecursive(
             if (className == L"SystemTray.LanguageTextIconContent" ||
                 name == L"LanguageInnerTextBlock")
                 nextLanguageText = true;
+            if (className == L"SystemTray.LanguageImageIconContent")
+                nextLanguageImage = true;
             if (className == L"SystemTray.ChevronIconView")
                 nextChevron = true;
 
@@ -1099,6 +1105,15 @@ void ApplyNativeTrayElementsRecursive(
             // so changing Foreground on a parent Control cannot recolor it.
             // Rebuild only the identified EarTrumpet Image as a monochrome
             // WriteableBitmap while preserving the original alpha mask.
+            if (!nextWeChat && nextLanguageImage) {
+                auto image = framework.try_as<Image>();
+                if (image) {
+                    ApplyEarTrumpetImage(image, mode);
+                    ++changed;
+                    Log(L"Windows LanguageImageIconContent image recolor applied.");
+                }
+            }
+
             if (!nextWeChat && nextEarTrumpet) {
                 auto image = framework.try_as<Image>();
                 if (image) {
@@ -1174,8 +1189,8 @@ void ApplyNativeTrayElementsRecursive(
             if (child) {
                 ApplyNativeTrayElementsRecursive(
                     child, depth + 1, mode, nextControlCenter,
-                    nextLanguageText, nextEarTrumpet, nextChevron,
-                    nextWeChat, changed);
+                    nextLanguageText, nextLanguageImage, nextEarTrumpet,
+                    nextChevron, nextWeChat, changed);
             }
         }
     } catch (const winrt::hresult_error& error) {
@@ -1190,8 +1205,8 @@ void ApplyNativeTrayElementsRecursive(
 
 void ApplyNativeTrayElementsRecursive(
     const UIElement& element, int depth, int mode,
-    bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
-    bool inChevron, bool inWeChat, int& changed);
+    bool inControlCenter, bool inLanguageText, bool inLanguageImage,
+    bool inEarTrumpet, bool inChevron, bool inWeChat, int& changed);
 
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
     for (auto it = g_earTrumpetLayoutObservers.begin();
@@ -1206,11 +1221,18 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
     }
     const auto weak = winrt::make_weak(element);
     const auto lastTick = std::make_shared<ULONGLONG>(0);
+    const auto refreshSubtree = [weak]() {
+        if (g_nativeTrayMode == 0) return;
+        if (auto root = weak.get()) {
+            int changed = 0;
+            ApplyNativeTrayElementsRecursive(
+                root, 0, g_nativeTrayMode,
+                false, false, false, true, false, false, changed);
+        }
+    };
     const auto token = element.LayoutUpdated(
         [weak, lastTick](const winrt::Windows::Foundation::IInspectable&,
                          const winrt::Windows::Foundation::IInspectable&) {
-            // Once TrayWhite has restored the original taskbar colors, do not
-            // keep walking EarTrumpet's visual tree after the app has exited.
             if (g_nativeTrayMode == 0) return;
             const ULONGLONG now = GetTickCount64();
             if (now - *lastTick < 120) return;
@@ -1218,10 +1240,24 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
             if (auto root = weak.get()) {
                 int changed = 0;
                 ApplyNativeTrayElementsRecursive(
-                    root, 0, g_nativeTrayMode, false, false, true, false, false, changed);
+                    root, 0, g_nativeTrayMode,
+                    false, false, false, true, false, false, changed);
             }
         });
-    g_earTrumpetLayoutObservers.push_back({ weak, token });
+    // EarTrumpet can update its shell HICON without replacing Image.Source.
+    // Listen for wheel input and accessible-name updates on this identified icon.
+    const auto wheelToken = element.PointerWheelChanged(
+        [refreshSubtree](const winrt::Windows::Foundation::IInspectable&,
+                         const winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs&) {
+            refreshSubtree();
+        });
+    const auto nameChangedToken = element.RegisterPropertyChangedCallback(
+        winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty(),
+        [refreshSubtree](const DependencyObject&, const DependencyProperty&) {
+            refreshSubtree();
+        });
+    g_earTrumpetLayoutObservers.push_back(
+        { weak, token, wheelToken, nameChangedToken });
 }
 
 void ApplyImeStatusRecursive(
@@ -1310,7 +1346,8 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     int changed = 0;
     ApplyImeStatus(root, mode);
     ApplyNativeTrayElementsRecursive(
-        root, 0, mode, false, false, false, false, false, changed);
+        root, 0, mode,
+        false, false, false, false, false, false, changed);
     std::wstringstream summary;
     summary << L"Native tray targets processed/restored: " << changed
             << L" mode=" << mode;
