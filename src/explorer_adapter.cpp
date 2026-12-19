@@ -14,6 +14,7 @@
 #endif
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
@@ -456,6 +457,224 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
     }
 }
 
+
+struct SavedControlForeground {
+    winrt::weak_ref<Control> element;
+    Brush original{ nullptr };
+};
+std::vector<SavedControlForeground> g_savedControlForegrounds;
+std::mutex g_savedControlForegroundsMutex;
+
+bool IsVolumeGlyph(const std::wstring& value) {
+    if (value.size() != 1) return false;
+    switch (value[0]) {
+    case L'\uE74F': case L'\uE992': case L'\uE993': case L'\uE994':
+    case L'\uE995': case L'\uEA85': case L'\uEBC5':
+        return true;
+    default: return false;
+    }
+}
+
+bool IsNetworkGlyph(const std::wstring& value) {
+    if (value.size() != 1) return false;
+    switch (value[0]) {
+    case L'\uE709': case L'\uE7F4': case L'\uE839':
+    case L'\uE86C': case L'\uE86D': case L'\uE86E':
+    case L'\uE86F': case L'\uE870':
+    case L'\uEC1E': case L'\uEC3C': case L'\uEC3D':
+    case L'\uEC3E': case L'\uEC3F': case L'\uF384':
+    case L'\uF8C3': case L'\uF8C4': case L'\uF8C5':
+    case L'\uF8C6': case L'\uF8C7': case L'\uF8C8':
+    case L'\uF8C9': case L'\uF8CA': case L'\uF8CB':
+    case L'\uF8CC':
+        return true;
+    default: return false;
+    }
+}
+
+bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
+    std::wstring lowerNeedle(needle ? needle : L"");
+    for (auto& ch : value) ch = static_cast<wchar_t>(towlower(ch));
+    for (auto& ch : lowerNeedle) ch = static_cast<wchar_t>(towlower(ch));
+    return !lowerNeedle.empty() && value.find(lowerNeedle) != std::wstring::npos;
+}
+
+void ApplySavedTextForeground(const TextBlock& text, int mode) {
+    std::lock_guard<std::mutex> lock(g_savedForegroundsMutex);
+    if (mode == 0) {
+        for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
+            auto saved = it->element.get();
+            if (!saved) {
+                it = g_savedForegrounds.erase(it);
+                continue;
+            }
+            if (winrt::get_abi(saved) == winrt::get_abi(text)) {
+                saved.Foreground(it->original);
+                it = g_savedForegrounds.erase(it);
+                Log(L"Restored native tray text foreground.");
+            } else {
+                ++it;
+            }
+        }
+        return;
+    }
+
+    if (!HasSavedForeground(text)) {
+        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
+    }
+    const winrt::Windows::UI::Color color = mode == 1
+        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+    auto current = text.Foreground().try_as<SolidColorBrush>();
+    if (!current || current.Color().A != color.A ||
+        current.Color().R != color.R || current.Color().G != color.G ||
+        current.Color().B != color.B) {
+        text.Foreground(SolidColorBrush(color));
+    }
+}
+
+void ApplySavedControlForeground(const Control& control, int mode) {
+    std::lock_guard<std::mutex> lock(g_savedControlForegroundsMutex);
+    if (mode == 0) {
+        for (auto it = g_savedControlForegrounds.begin();
+             it != g_savedControlForegrounds.end();) {
+            auto saved = it->element.get();
+            if (!saved) {
+                it = g_savedControlForegrounds.erase(it);
+                continue;
+            }
+            if (winrt::get_abi(saved) == winrt::get_abi(control)) {
+                saved.Foreground(it->original);
+                it = g_savedControlForegrounds.erase(it);
+                Log(L"Restored EarTrumpet tray control foreground.");
+            } else {
+                ++it;
+            }
+        }
+        return;
+    }
+
+    bool found = false;
+    for (const auto& state : g_savedControlForegrounds) {
+        auto saved = state.element.get();
+        if (saved && winrt::get_abi(saved) == winrt::get_abi(control)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        g_savedControlForegrounds.push_back(
+            { winrt::make_weak(control), control.Foreground() });
+    }
+    const winrt::Windows::UI::Color color = mode == 1
+        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+    auto current = control.Foreground().try_as<SolidColorBrush>();
+    if (!current || current.Color().A != color.A ||
+        current.Color().R != color.R || current.Color().G != color.G ||
+        current.Color().B != color.B) {
+        control.Foreground(SolidColorBrush(color));
+    }
+}
+
+// This deliberately targets only native volume/network glyphs, the native
+// language text indicator, and the explicitly named EarTrumpet notification
+// icon. WeChat is excluded by its accessible name before descending.
+void ApplyNativeTrayElementsRecursive(
+    const UIElement& element, int depth, int mode,
+    bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
+    bool inWeChat, int& changed) {
+    if (depth > 30 || changed >= 96) return;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        bool nextControlCenter = inControlCenter;
+        bool nextLanguageText = inLanguageText;
+        bool nextEarTrumpet = inEarTrumpet;
+        bool nextWeChat = inWeChat;
+
+        if (framework) {
+            const auto className = winrt::get_class_name(framework);
+            const auto name = framework.Name();
+            if (name == L"ControlCenterButton") nextControlCenter = true;
+            if (className == L"SystemTray.LanguageTextIconContent")
+                nextLanguageText = true;
+
+            std::wstring accessibleName;
+            try {
+                accessibleName = winrt::Windows::UI::Xaml::Automation::
+                    AutomationProperties::GetName(framework).c_str();
+            } catch (...) {}
+
+            if (ContainsInsensitive(accessibleName, L"wechat") ||
+                accessibleName.find(L"微信") != std::wstring::npos) {
+                nextWeChat = true;
+            }
+            if (!nextWeChat && ContainsInsensitive(accessibleName, L"eartrumpet")) {
+                nextEarTrumpet = true;
+            }
+
+            if (!nextWeChat && nextEarTrumpet &&
+                (className == L"SystemTray.NotifyIconView" ||
+                 className == L"SystemTray.IconView")) {
+                auto control = framework.try_as<Control>();
+                if (control) {
+                    ApplySavedControlForeground(control, mode);
+                    ++changed;
+                    Log(mode == 0
+                        ? L"EarTrumpet tray icon foreground restore requested."
+                        : L"EarTrumpet tray icon foreground updated by adaptive contrast.");
+                }
+            }
+
+            auto text = framework.try_as<TextBlock>();
+            if (text && !nextWeChat) {
+                const std::wstring value(text.Text().c_str());
+                const bool nativeVolumeOrNetwork = nextControlCenter &&
+                    (IsVolumeGlyph(value) || IsNetworkGlyph(value));
+                const bool nativeLanguageIndicator = nextLanguageText;
+                if (nativeVolumeOrNetwork || nativeLanguageIndicator) {
+                    ApplySavedTextForeground(text, mode);
+                    ++changed;
+                    if (nativeVolumeOrNetwork) {
+                        Log(IsVolumeGlyph(value)
+                            ? L"Native volume glyph foreground updated/restored."
+                            : L"Native network glyph foreground updated/restored.");
+                    } else {
+                        Log(L"Native language indicator text foreground updated/restored.");
+                    }
+                }
+            }
+        }
+
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count && changed < 96; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) {
+                ApplyNativeTrayElementsRecursive(
+                    child, depth + 1, mode, nextControlCenter,
+                    nextLanguageText, nextEarTrumpet, nextWeChat, changed);
+            }
+        }
+    } catch (const winrt::hresult_error& error) {
+        std::wstringstream line;
+        line << L"Native tray color operation HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        Log(L"Native tray color operation raised an exception.");
+    }
+}
+
+void ApplyNativeTrayElements(const UIElement& root, int mode) {
+    int changed = 0;
+    ApplyNativeTrayElementsRecursive(
+        root, 0, mode, false, false, false, false, changed);
+    std::wstringstream summary;
+    summary << L"Native tray targets processed/restored: " << changed
+            << L" mode=" << mode;
+    Log(summary.str());
+}
+
 void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
                   : L"----- Primary taskbar XAML probe begin -----");
@@ -542,6 +761,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         }
         int changed = 0;
         ApplyNamedClockText(content, 0, changed, mode);
+        ApplyNativeTrayElements(content, mode);
         std::wstringstream summary;
         summary << L"Clock text elements changed/restored: " << changed << L" mode=" << mode;
         Log(summary.str());
