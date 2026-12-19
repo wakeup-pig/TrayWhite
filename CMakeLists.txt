@@ -8,6 +8,7 @@ add_executable(TrayWhite WIN32
     src/core/color_policy.cpp
     src/diagnostics/logger.cpp
     src/diagnostics/taskbar_inspector.cpp
+    src/diagnostics/overlay_renderer.cpp
 )
 target_include_directories(TrayWhite PRIVATE include)
 target_compile_features(TrayWhite PRIVATE cxx_std_20)
