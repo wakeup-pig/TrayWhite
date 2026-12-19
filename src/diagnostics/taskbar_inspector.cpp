@@ -90,12 +90,12 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     BSTR name = nullptr, cls = nullptr;
     CONTROLTYPEID type = 0;
     RECT rect{};
-    HWND native = nullptr;
+    int nativeHandle = 0;
     element->get_CurrentName(&name);
     element->get_CurrentClassName(&cls);
     element->get_CurrentControlType(&type);
     element->get_CurrentBoundingRectangle(&rect);
-    element->get_CurrentNativeWindowHandle(&native);
+    element->get_CurrentNativeWindowHandle(&nativeHandle);
 
     const std::wstring nameText = BstrText(name);
     const std::wstring classText = BstrText(cls);
@@ -104,7 +104,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     const bool sampled = SampleLuminance(rect, luminance);
     line << L"UIA surface=" << surface << L" depth=" << depth
          << L" type=" << type << L" hwnd=0x" << std::hex
-         << reinterpret_cast<UINT_PTR>(native) << std::dec
+         << static_cast<unsigned int>(nativeHandle) << std::dec
          << L" class='" << classText << L"' name='" << nameText
          << L"' rect=" << RectText(rect);
     if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
@@ -112,7 +112,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     if (!hint.empty()) line << L" target_hint='" << hint << L"'";
     Logger::Write("UIA", line.str());
 
-    if (depth == 5 || count >= 160) return;
+    if (depth == 5 || count >= 80) return;
     IUIAutomationElement* child = nullptr;
     HRESULT hr = walker->GetFirstChildElement(element, &child);
     while (SUCCEEDED(hr) && child && count < 80) {
