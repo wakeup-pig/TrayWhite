@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <string>
 #include <sstream>
 #include <vector>
