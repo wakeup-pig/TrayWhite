@@ -49,6 +49,7 @@ std::wstring DataDir() {
 }
 
 std::wstring g_adapterRuntimePath;
+void Log(const std::wstring& msg);
 
 bool PrepareAdapterRuntimeCopy() {
     wchar_t executablePath[MAX_PATH]{};
