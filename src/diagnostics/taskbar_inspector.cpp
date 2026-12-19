@@ -172,8 +172,7 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         return L"EarTrumpet candidate";
     if (value.find(L"隐藏图标") != std::wstring::npos || value.find(L"show hidden") != std::wstring::npos ||
         value.find(L"overflow chevron") != std::wstring::npos ||
-        lowerClass == L"systemtray.chevroniconview" ||
-        lowerClass == L"systemtray.stack")
+        lowerClass == L"systemtray.chevroniconview")
         return L"Overflow chevron candidate";
     if (value.find(L"quick settings") != std::wstring::npos ||
         value.find(L"快速设置") != std::wstring::npos ||
@@ -185,7 +184,8 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         value.find(L"internet") != std::wstring::npos)
         return L"Wi-Fi candidate";
     if (value.find(L"音量") != std::wstring::npos || value.find(L"volume") != std::wstring::npos ||
-        value.find(L"speakers") != std::wstring::npos || value.find(L"audio") != std::wstring::npos)
+        value.find(L"speakers") != std::wstring::npos || value.find(L"audio") != std::wstring::npos ||
+        lowerClass == L"systemtray.omnibuttoncenter")
         return L"Native volume candidate";
     if (value.find(L"输入") != std::wstring::npos || value.find(L"ime") != std::wstring::npos ||
         value.find(L"input") != std::wstring::npos || value.find(L"中") != std::wstring::npos ||
@@ -196,11 +196,10 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         return L"IME candidate";
     if (lowerClass == L"systemtray.accentbutton")
         return L"Wi-Fi candidate";
-    if (lowerClass == L"systemtray.omnibuttonright")
-        return L"Native volume candidate";
-    if (lowerClass == L"systemtray.omnibutton" || lowerClass == L"systemtray.omnibuttonleft")
+    if (lowerClass == L"systemtray.omnibutton")
         return L"Clock/Date candidate";
-    if (lowerClass == L"systemtray.languageimageiconcontent")
+    if (lowerClass == L"systemtray.languagetexticoncontent" ||
+        lowerClass == L"systemtray.languageimageiconcontent")
         return L"IME candidate";
     if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
         value.find(L"clock") != std::wstring::npos || value.find(L"date") != std::wstring::npos)
@@ -253,9 +252,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
     double luminance = 0.0;
     const bool sampled = ownHint.empty() ? false : SampleLuminance(rect, luminance);
     OverlayKind overlayKind{};
-    const bool emptyLanguageContainer =
-        classText.find(L"SystemTray.AdaptiveTextBlock") == 0 && nameText.empty() && helpTextValue.empty();
-    if (!emptyLanguageContainer && ResolveOverlayKind(hint, overlayKind) &&
+    if (ResolveOverlayKind(hint, overlayKind) &&
         rect.right - rect.left >= 8 && rect.bottom - rect.top >= 8 &&
         rect.right - rect.left <= 180 && rect.bottom - rect.top <= 80) {
         auto duplicate = std::find_if(targets.begin(), targets.end(), [&](const OverlayTarget& t) {
