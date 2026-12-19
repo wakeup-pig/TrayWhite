@@ -15,6 +15,7 @@
 #include <functional>
 
 #include "traywhite/diagnostics/logger.h"
+#include "traywhite/core/color_policy.h"
 
 namespace traywhite {
 namespace {
@@ -75,6 +76,54 @@ BOOL CALLBACK EnumTaskbarWindows(HWND hwnd, LPARAM parameter) {
 double LinearChannel(BYTE channel) {
     double value = static_cast<double>(channel) / 255.0;
     return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+}
+
+bool SampleSurfaceLuminance(const RECT& r, Surface surface, double& luminance) {
+    const int width = r.right - r.left;
+    const int height = r.bottom - r.top;
+    if (width < 40 || height < 16) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    POINT points[8]{};
+    if (surface == Surface::MainTaskbar) {
+        const int x1 = r.left + width / 20;
+        const int x2 = r.left + width / 10;
+        const int x3 = r.right - width / 10;
+        const int x4 = r.right - width / 20;
+        const int y1 = r.top + height / 5;
+        const int y2 = r.bottom - height / 5;
+        points[0] = {x1, y1}; points[1] = {x2, y1};
+        points[2] = {x3, y1}; points[3] = {x4, y1};
+        points[4] = {x1, y2}; points[5] = {x2, y2};
+        points[6] = {x3, y2}; points[7] = {x4, y2};
+    } else {
+        points[0] = {r.left + 5, r.top + 5};
+        points[1] = {r.right - 6, r.top + 5};
+        points[2] = {r.left + 5, r.bottom - 6};
+        points[3] = {r.right - 6, r.bottom - 6};
+        points[4] = {r.left + width / 2, r.top + 5};
+        points[5] = {r.left + width / 2, r.bottom - 6};
+        points[6] = {r.left + 5, r.top + height / 2};
+        points[7] = {r.right - 6, r.top + height / 2};
+    }
+    double values[8]{};
+    unsigned valid = 0;
+    for (const auto& p : points) {
+        const COLORREF pixel = GetPixel(screen, p.x, p.y);
+        if (pixel == CLR_INVALID) continue;
+        values[valid++] = 0.2126 * LinearChannel(GetRValue(pixel))
+                        + 0.7152 * LinearChannel(GetGValue(pixel))
+                        + 0.0722 * LinearChannel(GetBValue(pixel));
+    }
+    ReleaseDC(nullptr, screen);
+    if (valid < 4) return false;
+    std::sort(values, values + valid);
+    const unsigned first = valid >= 6 ? 1 : 0;
+    const unsigned last = valid >= 6 ? valid - 1 : valid;
+    double sum = 0.0;
+    for (unsigned i = first; i < last; ++i) sum += values[i];
+    luminance = sum / static_cast<double>(last - first);
+    return true;
 }
 
 bool SampleLuminance(const RECT& r, double& luminance) {
@@ -220,16 +269,21 @@ void Worker() {
 
     Logger::Write("INFO", L"Taskbar discovery active. Read-only inspection; no Explorer visuals are modified.");
     std::wstring previousSignature;
+    IconColor mainColor = IconColor::Black;
+    IconColor overflowColor = IconColor::Black;
+    ULONGLONG nextUiScan = 0;
     while (g_running.load()) {
         std::vector<WindowRecord> windows;
         EnumWindows(EnumTaskbarWindows, reinterpret_cast<LPARAM>(&windows));
         std::wostringstream signature;
         for (const auto& window : windows) {
-            signature << reinterpret_cast<UINT_PTR>(window.hwnd) << L":" << window.className << L";";
+            signature << reinterpret_cast<UINT_PTR>(window.hwnd) << L":" << window.className
+                      << L":" << window.rect.left << L"," << window.rect.top << L","
+                      << window.rect.right << L"," << window.rect.bottom << L";";
         }
         const auto currentSignature = signature.str();
         if (currentSignature != previousSignature) {
-            Logger::Write("WINDOW", L"Taskbar-related top-level windows changed.");
+            Logger::Write("WINDOW", L"Taskbar-related windows or geometry changed.");
             for (const auto& window : windows) {
                 std::wostringstream line;
                 line << L"hwnd=0x" << std::hex << reinterpret_cast<UINT_PTR>(window.hwnd)
@@ -239,12 +293,38 @@ void Worker() {
                 Logger::Write("WINDOW", line.str());
             }
             previousSignature = currentSignature;
+            nextUiScan = 0;
         }
+
         for (const auto& window : windows) {
-            if (!g_running.load()) break;
-            ScanWindow(automation, walker, window);
+            const bool isMain = window.className == L"Shell_TrayWnd" ||
+                                window.className == L"Shell_SecondaryTrayWnd";
+            const bool isOverflow = window.className == L"NotifyIconOverflowWindow" ||
+                                    window.className == L"TopLevelWindowForOverflowXamlIsland";
+            if (!isMain && !isOverflow) continue;
+            double luminance = 0.0;
+            const Surface surface = isMain ? Surface::MainTaskbar : Surface::OverflowFlyout;
+            if (!SampleSurfaceLuminance(window.rect, surface, luminance)) continue;
+            const SurfaceSample sample{surface, luminance, true};
+            IconColor& previous = isMain ? mainColor : overflowColor;
+            const IconColor decided = ColorPolicy::Decide(DisplayMode::Auto, sample, previous, 0.08);
+            if (decided != previous) {
+                previous = decided;
+                Logger::Write("COLOR", std::wstring(isMain ? L"Main taskbar -> " : L"Overflow flyout -> ") +
+                    (decided == IconColor::White ? L"WHITE" : L"BLACK") +
+                    L" (luminance=" + std::to_wstring(luminance) + L")");
+            }
         }
-        for (int i = 0; i < 50 && g_running.load(); ++i) Sleep(100);
+
+        const ULONGLONG now = GetTickCount64();
+        if (now >= nextUiScan) {
+            for (const auto& window : windows) {
+                if (!g_running.load()) break;
+                ScanWindow(automation, walker, window);
+            }
+            nextUiScan = now + 2000;
+        }
+        Sleep(100);
     }
     walker->Release();
     automation->Release();
