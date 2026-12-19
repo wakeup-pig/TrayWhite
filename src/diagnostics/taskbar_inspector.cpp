@@ -23,6 +23,27 @@ std::wstring BstrText(BSTR value) {
     return result;
 }
 
+std::wstring TargetHint(std::wstring value, const std::wstring& className) {
+    value += L" ";
+    value += className;
+    CharLowerBuffW(value.data(), static_cast<DWORD>(value.size()));
+    struct Hint { const wchar_t* token; const wchar_t* label; };
+    constexpr Hint hints[] = {
+        {L"clock", L"Clock/Date candidate"}, {L"date", L"Clock/Date candidate"},
+        {L"network", L"Wi-Fi candidate"}, {L"wi-fi", L"Wi-Fi candidate"},
+        {L"wifi", L"Wi-Fi candidate"}, {L"volume", L"Volume candidate"},
+        {L"audio", L"Audio candidate"}, {L"eartrumpet", L"EarTrumpet candidate"},
+        {L"input", L"IME candidate"}, {L"ime", L"IME candidate"},
+        {L"wechat", L"WeChat IME candidate"}, {L"微信", L"WeChat IME candidate"},
+        {L"隐藏图标", L"Overflow chevron candidate"}, {L"show hidden", L"Overflow chevron candidate"},
+        {L"overflow", L"Overflow candidate"}
+    };
+    for (const auto& hint : hints) {
+        if (value.find(hint.token) != std::wstring::npos) return hint.label;
+    }
+    return L"";
+}
+
 std::wstring RectText(const RECT& r) {
     std::wostringstream s;
     s << L"[" << r.left << L"," << r.top << L" - " << r.right << L"," << r.bottom << L"]";
@@ -87,6 +108,8 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
          << L" class='" << classText << L"' name='" << nameText
          << L"' rect=" << RectText(rect);
     if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
+    const auto hint = TargetHint(nameText, classText);
+    if (!hint.empty()) line << L" target_hint='" << hint << L"'";
     Logger::Write("UIA", line.str());
 
     if (depth == 5 || count >= 160) return;
