@@ -132,15 +132,22 @@ double SampleTaskbarLuma() {
     HDC dc = GetDC(nullptr);
     if (!dc) return -1.0;
 
-    // Nine-point sparse sampling keeps the median robust while reducing
-    // per-tick GDI calls. Avoid disk logging in this latency-sensitive path.
+    // Sample the notification-area end of the taskbar, where the tray
+    // background behind clock/network/audio actually changes with flyouts and
+    // translucent taskbar effects. Sampling the whole monitor-width taskbar
+    // lets a dark wallpaper dominate the median even while the tray band is
+    // visibly light (especially with a right-aligned compact taskbar surface).
+    // Keep a bounded 620px band so the work remains constant on ultrawide
+    // displays, and use a 3x3 median to reject glyph pixels and transient noise.
     constexpr int xParts[] = { 15, 50, 85 };
     constexpr int yParts[] = { 25, 50, 75 };
+    const int sampleWidth = (std::min)(width, 620);
+    const int sampleLeft = rect.right - sampleWidth;
     double values[9]{};
     int count = 0;
     for (int yp : yParts) {
         for (int xp : xParts) {
-            const int x = rect.left + (width * xp) / 100;
+            const int x = sampleLeft + (sampleWidth * xp) / 100;
             const int y = rect.top + (height * yp) / 100;
             const COLORREF pixel = GetPixel(dc, x, y);
             if (pixel == CLR_INVALID) continue;
