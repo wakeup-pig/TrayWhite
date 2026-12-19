@@ -567,6 +567,13 @@ struct SavedImageSource {
     Rectangle overlay{ nullptr };
     winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
     bool opacityCaptured = false;
+    // Legacy async-render state is retained for binary/source compatibility;
+    // the active implementation no longer replaces Image.Source or starts renders.
+    ImageSource recoloredSource{ nullptr };
+    bool pending = false;
+    winrt::event_token imageOpenedToken{};
+    bool imageOpenedRegistered = false;
+    bool waitingForImageOpened = false;
     int mode = 0;
     std::int64_t sourceChangedToken = 0;
     std::uint64_t sourceGeneration = 0;
@@ -787,6 +794,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         overlay.HorizontalAlignment(image.HorizontalAlignment());
         overlay.VerticalAlignment(image.VerticalAlignment());
         overlay.Visibility(image.Visibility());
+        overlay.Opacity(image.Opacity());
         overlay.RenderTransform(image.RenderTransform());
         overlay.RenderTransformOrigin(image.RenderTransformOrigin());
         Grid::SetRow(overlay, Grid::GetRow(image));
@@ -812,6 +820,8 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved->overlay.HorizontalAlignment(image.HorizontalAlignment());
         saved->overlay.VerticalAlignment(image.VerticalAlignment());
         saved->overlay.Visibility(image.Visibility());
+        saved->overlay.Opacity(saved->originalOpacity == DependencyProperty::UnsetValue()
+            ? 1.0 : image.Opacity());
         image.Opacity(0.0);
     }
     saved->mode = mode;
