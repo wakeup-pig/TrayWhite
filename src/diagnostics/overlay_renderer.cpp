@@ -290,7 +290,7 @@ void OverlayRenderer::Update(const std::vector<OverlayTarget>& targets) noexcept
                 entry.target = target;
                 entry.hwnd = CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                    kOverlayClass, L"", WS_CHILD | WS_VISIBLE,
+                    kOverlayClass, L"", WS_CHILD,
                     0, 0, 1, 1, target.parent, nullptr, GetModuleHandleW(nullptr), nullptr);
                 if (!entry.hwnd) continue;
                 g_entries.push_back(entry);
