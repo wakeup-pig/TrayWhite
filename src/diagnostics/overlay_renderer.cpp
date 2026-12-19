@@ -199,8 +199,19 @@ void DrawVolume(HDC dc, int width, int height, COLORREF color) {
     HGDIOBJ oldPen = SelectObject(dc, pen);
     Polygon(dc, speaker, ARRAYSIZE(speaker));
     SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Arc(dc, width/2, height/4, width*5/4, height*3/4, width, height/4, width, height*3/4);
-    Arc(dc, width/2, height/8, width*3/2, height*7/8, width*5/4, height/8, width*5/4, height*7/8);
+    const int cx = width * 43 / 100;
+    const int cy = height / 2;
+    for (int band = 0; band < 2; ++band) {
+        const double rx = width * (band == 0 ? 0.23 : 0.38);
+        const double ry = height * (band == 0 ? 0.30 : 0.43);
+        POINT wave[13]{};
+        for (int i = 0; i <= 12; ++i) {
+            const double angle = (-55.0 + i * 110.0 / 12.0) * 3.141592653589793 / 180.0;
+            wave[i] = {cx + static_cast<int>(std::cos(angle) * rx),
+                       cy + static_cast<int>(std::sin(angle) * ry)};
+        }
+        Polyline(dc, wave, 13);
+    }
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
     DeleteObject(brush);
