@@ -172,7 +172,8 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         return L"EarTrumpet candidate";
     if (value.find(L"隐藏图标") != std::wstring::npos || value.find(L"show hidden") != std::wstring::npos ||
         value.find(L"overflow chevron") != std::wstring::npos ||
-        lowerClass == L"systemtray.chevroniconview")
+        lowerClass == L"systemtray.chevroniconview" ||
+        lowerClass == L"systemtray.stack")
         return L"Overflow chevron candidate";
     if (value.find(L"quick settings") != std::wstring::npos ||
         value.find(L"快速设置") != std::wstring::npos ||
@@ -192,6 +193,14 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         value.find(L"拼音") != std::wstring::npos || value.find(L"英") != std::wstring::npos ||
         value.find(L"english") != std::wstring::npos || value.find(L"eng") != std::wstring::npos ||
         value.find(L"languageinnertextblock") != std::wstring::npos)
+        return L"IME candidate";
+    if (lowerClass == L"systemtray.accentbutton")
+        return L"Wi-Fi candidate";
+    if (lowerClass == L"systemtray.omnibuttonright")
+        return L"Native volume candidate";
+    if (lowerClass == L"systemtray.omnibutton" || lowerClass == L"systemtray.omnibuttonleft")
+        return L"Clock/Date candidate";
+    if (lowerClass == L"systemtray.languageimageiconcontent")
         return L"IME candidate";
     if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
         value.find(L"clock") != std::wstring::npos || value.find(L"date") != std::wstring::npos)
@@ -218,7 +227,8 @@ bool ResolveOverlayKind(const std::wstring& hint, OverlayKind& kind) {
 
 void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surface surface,
                 IconColor color, HWND parent, unsigned depth, unsigned& count,
-                IUIAutomationTreeWalker* walker, std::vector<OverlayTarget>& targets) {
+                IUIAutomationTreeWalker* walker, std::vector<OverlayTarget>& targets,
+                const std::wstring& inheritedHint = {}, const std::wstring& inheritedName = {}) {
     if (!element || depth > 10 || count >= 700) return;
     ++count;
     BSTR name = nullptr, cls = nullptr, automationId = nullptr, helpText = nullptr;
@@ -236,9 +246,12 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
     const std::wstring classText = BstrText(cls);
     const std::wstring automationText = BstrText(automationId);
     const std::wstring helpTextValue = BstrText(helpText);
-    const auto hint = TargetHint(nameText + L" " + automationText + L" " + helpTextValue, classText);
+    const auto ownHint = TargetHint(nameText + L" " + automationText + L" " + helpTextValue, classText);
+    const auto hint = ownHint.empty() ? inheritedHint : ownHint;
+    const auto effectiveName = !nameText.empty() ? nameText :
+        (!helpTextValue.empty() ? helpTextValue : inheritedName);
     double luminance = 0.0;
-    const bool sampled = hint.empty() ? false : SampleLuminance(rect, luminance);
+    const bool sampled = ownHint.empty() ? false : SampleLuminance(rect, luminance);
     OverlayKind overlayKind{};
     const bool emptyLanguageContainer =
         classText.find(L"SystemTray.AdaptiveTextBlock") == 0 && nameText.empty() && helpTextValue.empty();
@@ -249,14 +262,14 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
             return t.parent == parent && t.kind == overlayKind;
         });
         if (duplicate == targets.end()) {
-            targets.push_back(OverlayTarget{parent, rect, overlayKind, surface, color, nameText.empty() ? helpTextValue : nameText});
+            targets.push_back(OverlayTarget{parent, rect, overlayKind, surface, color, effectiveName});
         } else if (overlayKind != OverlayKind::ClockDate &&
                    overlayKind != OverlayKind::WifiVolumeGroup) {
             const long newArea = (rect.right - rect.left) * (rect.bottom - rect.top);
             const long oldArea = (duplicate->screenRect.right - duplicate->screenRect.left) *
                                  (duplicate->screenRect.bottom - duplicate->screenRect.top);
             if (newArea > 0 && newArea < oldArea) {
-                *duplicate = OverlayTarget{parent, rect, overlayKind, surface, color, nameText.empty() ? helpTextValue : nameText};
+                *duplicate = OverlayTarget{parent, rect, overlayKind, surface, color, effectiveName};
             }
         }
     }
@@ -278,7 +291,8 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
     IUIAutomationElement* child = nullptr;
     HRESULT hr = walker->GetFirstChildElement(element, &child);
     while (SUCCEEDED(hr) && child && count < 700) {
-        LogElement(child, surfaceName, surface, color, parent, depth + 1, count, walker, targets);
+        LogElement(child, surfaceName, surface, color, parent, depth + 1, count, walker, targets,
+                   hint, effectiveName);
         IUIAutomationElement* next = nullptr;
         hr = walker->GetNextSiblingElement(child, &next);
         child->Release();
