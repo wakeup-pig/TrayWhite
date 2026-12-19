@@ -9,7 +9,6 @@
 namespace {
 constexpr wchar_t kClassName[] = L"TrayWhite.V3.Window";
 constexpr UINT kTrayCallback = WM_APP + 10;
-constexpr UINT_PTR kOverlayRefreshTimer = 1;
 constexpr UINT kCmdAuto = 1001, kCmdBlack = 1002, kCmdWhite = 1003;
 constexpr UINT kCmdStartup = 1004, kCmdExit = 1099;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -83,7 +82,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!hadValue) g_startup = SetStartup(true);
         }
         traywhite::Logger::Write("INFO", L"TrayWhite started. Startup registration initialized.");
-        SetTimer(hwnd, kOverlayRefreshTimer, 100, nullptr);
         traywhite::TaskbarInspector::Start(hwnd);
         return 0;
     }
@@ -99,10 +97,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         traywhite::OverlayRenderer::SetSurfaceColors(
             static_cast<traywhite::IconColor>(wp),
             static_cast<traywhite::IconColor>(lp));
-        return 0;
-    }
-    if (msg == WM_TIMER && wp == kOverlayRefreshTimer) {
-        traywhite::OverlayRenderer::Refresh();
         return 0;
     }
     if (msg == kTrayCallback) {
@@ -123,7 +117,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_DESTROY) {
-        KillTimer(hwnd, kOverlayRefreshTimer);
         traywhite::TaskbarInspector::Stop();
         traywhite::OverlayRenderer::Clear();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
