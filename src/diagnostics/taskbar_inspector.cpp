@@ -257,14 +257,14 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
             return t.parent == parent && t.kind == overlayKind;
         });
         if (duplicate == targets.end()) {
-            targets.push_back(OverlayTarget{parent, rect, overlayKind, surface, color, nameText});
+            targets.push_back(OverlayTarget{parent, rect, overlayKind, surface, color, nameText.empty() ? helpTextValue : nameText});
         } else if (overlayKind != OverlayKind::ClockDate &&
                    overlayKind != OverlayKind::WifiVolumeGroup) {
             const long newArea = (rect.right - rect.left) * (rect.bottom - rect.top);
             const long oldArea = (duplicate->screenRect.right - duplicate->screenRect.left) *
                                  (duplicate->screenRect.bottom - duplicate->screenRect.top);
             if (newArea > 0 && newArea < oldArea) {
-                *duplicate = OverlayTarget{parent, rect, overlayKind, surface, color, nameText};
+                *duplicate = OverlayTarget{parent, rect, overlayKind, surface, color, nameText.empty() ? helpTextValue : nameText};
             }
         }
     }
