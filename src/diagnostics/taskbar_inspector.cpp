@@ -165,38 +165,42 @@ bool SampleLuminance(const RECT& r, double& luminance) {
 
 std::wstring TargetHint(const std::wstring& name, const std::wstring& className) {
     std::wstring value = name + L" " + className;
-    if (value.find(L"微信") != std::wstring::npos || value.find(L"WeChat") != std::wstring::npos || value.find(L"wechat") != std::wstring::npos)
+    std::wstring lowerClass = className;
+    if (!value.empty()) CharLowerBuffW(value.data(), static_cast<DWORD>(value.size()));
+    if (!lowerClass.empty()) CharLowerBuffW(lowerClass.data(), static_cast<DWORD>(lowerClass.size()));
+
+    if (value.find(L"微信") != std::wstring::npos || value.find(L"wechat") != std::wstring::npos)
         return L"WeChat IME candidate";
-    if (value.find(L"EarTrumpet") != std::wstring::npos || value.find(L"eartrumpet") != std::wstring::npos)
+    if (value.find(L"eartrumpet") != std::wstring::npos)
         return L"EarTrumpet candidate";
-    if (value.find(L"隐藏图标") != std::wstring::npos || value.find(L"Show hidden") != std::wstring::npos)
+    if (value.find(L"隐藏图标") != std::wstring::npos || value.find(L"show hidden") != std::wstring::npos ||
+        value.find(L"overflow chevron") != std::wstring::npos)
         return L"Overflow chevron candidate";
-    if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
-        value.find(L"Clock") != std::wstring::npos || value.find(L"Date") != std::wstring::npos)
-        return L"Clock/Date candidate";
-    if (value.find(L"Quick settings") != std::wstring::npos ||
+    if (value.find(L"quick settings") != std::wstring::npos ||
         value.find(L"快速设置") != std::wstring::npos ||
         value.find(L"网络和音量") != std::wstring::npos)
         return L"Wi-Fi/volume group candidate";
-    if (value.find(L"网络") != std::wstring::npos || value.find(L"Wi-Fi") != std::wstring::npos ||
-        value.find(L"WiFi") != std::wstring::npos || value.find(L"Network") != std::wstring::npos ||
-        value.find(L"Internet") != std::wstring::npos)
+    if (value.find(L"网络") != std::wstring::npos || value.find(L"wi-fi") != std::wstring::npos ||
+        value.find(L"wifi") != std::wstring::npos || value.find(L"network") != std::wstring::npos ||
+        value.find(L"internet") != std::wstring::npos)
         return L"Wi-Fi candidate";
-    if (value.find(L"音量") != std::wstring::npos || value.find(L"Volume") != std::wstring::npos ||
-        value.find(L"Speakers") != std::wstring::npos || value.find(L"Audio") != std::wstring::npos)
+    if (value.find(L"音量") != std::wstring::npos || value.find(L"volume") != std::wstring::npos ||
+        value.find(L"speakers") != std::wstring::npos || value.find(L"audio") != std::wstring::npos)
         return L"Native volume candidate";
-    if (value.find(L"输入") != std::wstring::npos || value.find(L"IME") != std::wstring::npos ||
-        value.find(L"Input") != std::wstring::npos || value.find(L"中") != std::wstring::npos ||
-        value.find(L"Chinese") != std::wstring::npos || value.find(L"Pinyin") != std::wstring::npos ||
+    if (value.find(L"输入") != std::wstring::npos || value.find(L"ime") != std::wstring::npos ||
+        value.find(L"input") != std::wstring::npos || value.find(L"中") != std::wstring::npos ||
+        value.find(L"chinese") != std::wstring::npos || value.find(L"pinyin") != std::wstring::npos ||
         value.find(L"拼音") != std::wstring::npos)
         return L"IME candidate";
-    if (className.find(L"SystemTray.OmniButton") == 0)
+    if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
+        value.find(L"clock") != std::wstring::npos || value.find(L"date") != std::wstring::npos ||
+        lowerClass.find(L"systemtray.omnibutton") == 0)
         return L"Clock/Date candidate";
-    if (className.find(L"SystemTray.IconView") == 0)
+    if (lowerClass.find(L"systemtray.iconview") == 0)
         return L"System tray icon collection candidate";
-    if (value.find(L"overflow") != std::wstring::npos || value.find(L"Overflow") != std::wstring::npos)
+    if (value.find(L"overflow") != std::wstring::npos)
         return L"Overflow surface candidate";
-    if (className.find(L"SystemTray.") == 0 || className.find(L"Taskbar.") == 0)
+    if (lowerClass.find(L"systemtray.") == 0 || lowerClass.find(L"taskbar.") == 0)
         return L"Windows 11 XAML taskbar candidate";
     return {};
 }
