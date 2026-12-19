@@ -396,6 +396,7 @@ void Worker() {
                 break;
             }
         }
+        const bool hasVisibleNotifyOverflow = visibleNotifyOverflow != nullptr;
         for (const auto& window : windows) {
             const bool isMain = window.className == L"Shell_TrayWnd" ||
                                 window.className == L"Shell_SecondaryTrayWnd";
