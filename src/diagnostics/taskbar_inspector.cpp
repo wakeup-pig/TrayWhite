@@ -30,7 +30,7 @@ std::wstring RectText(const RECT& r) {
 
 void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned depth,
                 unsigned& count, IUIAutomationTreeWalker* walker) {
-    if (!element || depth > 5 || count >= 160) return;
+    if (!element || depth > 5 || count >= 80) return;
     ++count;
 
     BSTR name = nullptr, cls = nullptr;
@@ -56,7 +56,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     if (depth == 5 || count >= 160) return;
     IUIAutomationElement* child = nullptr;
     HRESULT hr = walker->GetFirstChildElement(element, &child);
-    while (SUCCEEDED(hr) && child && count < 160) {
+    while (SUCCEEDED(hr) && child && count < 80) {
         LogElement(child, surface, depth + 1, count, walker);
         IUIAutomationElement* next = nullptr;
         hr = walker->GetNextSiblingElement(child, &next);
@@ -107,7 +107,7 @@ void Worker() {
         while (g_running.load()) {
             ScanSurface(automation, walker, L"Shell_TrayWnd", L"MainTaskbar");
             ScanSurface(automation, walker, L"NotifyIconOverflowWindow", L"OverflowFlyout");
-            for (int i = 0; i < 100 && g_running.load(); ++i) Sleep(100);
+            for (int i = 0; i < 300 && g_running.load(); ++i) Sleep(100);
         }
         walker->Release();
     } else {
