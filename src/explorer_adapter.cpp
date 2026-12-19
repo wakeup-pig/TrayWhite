@@ -570,7 +570,9 @@ struct SavedImageSource {
     winrt::event_token imageOpenedToken{};
     bool imageOpenedRegistered = false;
     bool waitingForImageOpened = false;
+    ULONGLONG sourceChangedTick = 0;
     int mode = 0;
+    int renderedMode = 0;
     std::int64_t sourceChangedToken = 0;
     std::uint64_t sourceGeneration = 0;
 };
@@ -674,6 +676,7 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
             co_return;
         }
         saved->recoloredSource = recolored;
+        saved->renderedMode = requestedMode;
         saved->overlay.Source(recolored);
         saved->overlay.Opacity(saved->originalOpacityValue);
         image.Opacity(0.0);
@@ -722,6 +725,7 @@ void RemoveImageTintOverlay(SavedImageSource& saved) {
     saved.opacityCaptured = false;
     saved.originalOpacity = nullptr;
     saved.recoloredSource = nullptr;
+    saved.renderedMode = 0;
     saved.mode = 0;
 }
 
@@ -813,8 +817,10 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
                     if (currentIdentity != oldIdentity) {
                         state->original = currentSource;
                         state->recoloredSource = nullptr;
+                        state->renderedMode = 0;
                         state->pending = false;
                         state->waitingForImageOpened = true;
+                        state->sourceChangedTick = GetTickCount64();
                         ++state->sourceGeneration;
                         changedImage.Opacity(state->originalOpacityValue);
                         Log(L"Taskbar image source changed; kept binding and waiting for new source content.");
@@ -852,7 +858,9 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
     if (sourceIdentity != originalIdentity) {
         saved->original = source;
         saved->recoloredSource = nullptr;
+        saved->renderedMode = 0;
         saved->waitingForImageOpened = true;
+        saved->sourceChangedTick = GetTickCount64();
         saved->pending = false;
         ++saved->sourceGeneration;
         image.Opacity(saved->originalOpacityValue);
@@ -861,11 +869,15 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
     saved->mode = mode;
     if (saved->waitingForImageOpened) {
         if (image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
+        // ImageOpened is preferred. If the shell reuses a cached source and
+        // emits no event, the staged wheel refreshes release this wait after
+        // the replacement has had time to load.
+        if (GetTickCount64() - saved->sourceChangedTick < 350) return;
         saved->waitingForImageOpened = false;
     }
     if (saved->pending) return;
     if (saved->recoloredSource && sourceIdentity == originalIdentity &&
-        saved->mode == mode && image.Opacity() == 0.0) return;
+        saved->renderedMode == mode && image.Opacity() == 0.0) return;
 
     saved->pending = true;
     image.Opacity(saved->originalOpacityValue);
