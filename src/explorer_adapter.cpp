@@ -48,6 +48,7 @@ namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
 
 struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
+int g_nativeTrayMode = 2;
 std::vector<SavedForeground> g_savedForegrounds;
 std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
@@ -492,7 +493,6 @@ struct SavedImageSource {
     std::uint64_t sourceGeneration = 0;
 };
 std::vector<SavedImageSource> g_savedImageSources;
-int g_nativeTrayMode = 2;
 
 void ApplyEarTrumpetImage(const Image& image, int mode);
 
@@ -800,7 +800,7 @@ void ApplyNativeTrayElementsRecursive(
     const UIElement& element, int depth, int mode,
     bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
     bool inWeChat, int& changed) {
-    if (depth > 30 || changed >= 96) return;
+    if (depth > 30) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
         bool nextControlCenter = inControlCenter;
@@ -893,7 +893,7 @@ void ApplyNativeTrayElementsRecursive(
         }
 
         const int count = VisualTreeHelper::GetChildrenCount(element);
-        for (int i = 0; i < count && changed < 96; ++i) {
+        for (int i = 0; i < count; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) {
                 ApplyNativeTrayElementsRecursive(
@@ -911,9 +911,78 @@ void ApplyNativeTrayElementsRecursive(
     }
 }
 
+void ApplyImeStatusRecursive(
+    const UIElement& element, int depth, bool inWeChat,
+    int mode, int& visited, int& matched) {
+    // Dedicated pass: earlier tray nodes cannot consume a shared change budget
+    // and prevent the language glyph from being reached.
+    if (depth > 40 || visited >= 12000) return;
+    ++visited;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        bool nextWeChat = inWeChat;
+        if (framework) {
+            const auto name = framework.Name();
+            const std::wstring frameworkName(name.c_str());
+            std::wstring accessibleName;
+            try {
+                accessibleName = winrt::Windows::UI::Xaml::Automation::
+                    AutomationProperties::GetName(framework).c_str();
+            } catch (...) {}
+            if (ContainsInsensitive(accessibleName, L"wechat") ||
+                ContainsInsensitive(frameworkName, L"wechat") ||
+                accessibleName.find(L"微信") != std::wstring::npos ||
+                frameworkName.find(L"微信") != std::wstring::npos) {
+                nextWeChat = true;
+            }
+            if (!nextWeChat) {
+                auto text = framework.try_as<TextBlock>();
+                if (text) {
+                    const std::wstring visibleText(text.Text().c_str());
+                    if (IsImeStatusText(visibleText) || IsImeStatusText(accessibleName)) {
+                        ApplySavedTextForeground(text, mode);
+                        ++matched;
+                        std::wstringstream line;
+                        line << L"Dedicated IME pass applied text=\"" << visibleText
+                             << L"\" automationName=\"" << accessibleName
+                             << L"\" mode=" << mode
+                             << L" size=" << framework.ActualWidth()
+                             << L"x" << framework.ActualHeight();
+                        Log(line.str());
+                    }
+                }
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count && visited < 12000; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child)
+                ApplyImeStatusRecursive(child, depth + 1, nextWeChat, mode, visited, matched);
+        }
+    } catch (const winrt::hresult_error& error) {
+        std::wstringstream line;
+        line << L"Dedicated IME traversal HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        Log(L"Dedicated IME traversal raised an exception.");
+    }
+}
+
+void ApplyImeStatus(const UIElement& root, int mode) {
+    int visited = 0;
+    int matched = 0;
+    ApplyImeStatusRecursive(root, 0, false, mode, visited, matched);
+    std::wstringstream line;
+    line << L"Dedicated IME pass finished: visited=" << visited
+         << " matched=" << matched << " mode=" << mode;
+    Log(line.str());
+}
+
 void ApplyNativeTrayElements(const UIElement& root, int mode) {
     g_nativeTrayMode = mode;
     int changed = 0;
+    ApplyImeStatus(root, mode);
     ApplyNativeTrayElementsRecursive(
         root, 0, mode, false, false, false, false, changed);
     std::wstringstream summary;
