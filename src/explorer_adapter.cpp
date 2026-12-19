@@ -597,7 +597,10 @@ void ApplyNativeTrayElementsRecursive(
             const auto className = winrt::get_class_name(framework);
             const auto name = framework.Name();
             if (name == L"ControlCenterButton") nextControlCenter = true;
-            if (className == L"SystemTray.LanguageTextIconContent")
+            // Windows builds differ: LanguageTextIconContent may be exposed as
+            // either the runtime class or the FrameworkElement name.
+            if (ContainsInsensitive(std::wstring(className.c_str()), L"LanguageTextIconContent") ||
+                ContainsInsensitive(std::wstring(name.c_str()), L"LanguageTextIconContent"))
                 nextLanguageText = true;
 
             std::wstring accessibleName;
@@ -606,24 +609,27 @@ void ApplyNativeTrayElementsRecursive(
                     AutomationProperties::GetName(framework).c_str();
             } catch (...) {}
 
+            const std::wstring frameworkName(name.c_str());
             if (ContainsInsensitive(accessibleName, L"wechat") ||
-                accessibleName.find(L"微信") != std::wstring::npos) {
+                ContainsInsensitive(frameworkName, L"wechat") ||
+                accessibleName.find(L"微信") != std::wstring::npos ||
+                frameworkName.find(L"微信") != std::wstring::npos) {
                 nextWeChat = true;
             }
-            if (!nextWeChat && ContainsInsensitive(accessibleName, L"eartrumpet")) {
+            if (!nextWeChat &&
+                (ContainsInsensitive(accessibleName, L"eartrumpet") ||
+                 ContainsInsensitive(frameworkName, L"eartrumpet"))) {
                 nextEarTrumpet = true;
             }
 
-            if (!nextWeChat && nextEarTrumpet &&
-                (className == L"SystemTray.NotifyIconView" ||
-                 className == L"SystemTray.IconView")) {
+            // Recolor only foreground-capable descendants inside the
+            // explicitly identified EarTrumpet icon subtree. ImageIcon bitmap
+            // pixels are intentionally not altered by this operation.
+            if (!nextWeChat && nextEarTrumpet) {
                 auto control = framework.try_as<Control>();
                 if (control) {
                     ApplySavedControlForeground(control, mode);
                     ++changed;
-                    Log(mode == 0
-                        ? L"EarTrumpet tray icon foreground restore requested."
-                        : L"EarTrumpet tray icon foreground updated by adaptive contrast.");
                 }
             }
 
@@ -633,15 +639,18 @@ void ApplyNativeTrayElementsRecursive(
                 const bool nativeVolumeOrNetwork = nextControlCenter &&
                     (IsVolumeGlyph(value) || IsNetworkGlyph(value));
                 const bool nativeLanguageIndicator = nextLanguageText;
-                if (nativeVolumeOrNetwork || nativeLanguageIndicator) {
+                const bool earTrumpetText = nextEarTrumpet;
+                if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
                     ++changed;
                     if (nativeVolumeOrNetwork) {
                         Log(IsVolumeGlyph(value)
                             ? L"Native volume glyph foreground updated/restored."
                             : L"Native network glyph foreground updated/restored.");
-                    } else {
+                    } else if (nativeLanguageIndicator) {
                         Log(L"Native language indicator text foreground updated/restored.");
+                    } else {
+                        Log(L"EarTrumpet foreground-capable text descendant updated/restored.");
                     }
                 }
             }
