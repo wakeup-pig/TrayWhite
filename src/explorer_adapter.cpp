@@ -34,6 +34,8 @@ using winrt::Windows::UI::Xaml::Controls::TextBlock;
 using winrt::Windows::UI::Xaml::Media::Brush;
 using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
 using winrt::Windows::UI::Xaml::UIElement;
+using winrt::Windows::UI::Xaml::DependencyObject;
+using winrt::Windows::UI::Xaml::DependencyProperty;
 using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 using winrt::Windows::UI::Xaml::Media::ImageSource;
@@ -486,8 +488,11 @@ struct SavedImageSource {
     ImageSource recoloredSource{ nullptr };
     int mode = 0;
     bool pending = false;
+    std::int64_t sourceChangedToken = 0;
+    std::uint64_t sourceGeneration = 0;
 };
 std::vector<SavedImageSource> g_savedImageSources;
+int g_nativeTrayMode = 2;
 
 void ApplyEarTrumpetImage(const Image& image, int mode);
 
@@ -514,7 +519,7 @@ bool GetBufferBytes(const winrt::Windows::Storage::Streams::IBuffer& buffer,
 }
 
 winrt::fire_and_forget RecolorEarTrumpetImageAsync(
-    winrt::weak_ref<Image> weakImage, int requestedMode) {
+    winrt::weak_ref<Image> weakImage, int requestedMode, std::uint64_t requestedGeneration) {
     auto image = weakImage.get();
     if (!image) co_return;
 
@@ -570,7 +575,7 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
 
         auto saved = FindSavedImageSource(image);
         if (!saved) co_return;
-        if (saved->mode != requestedMode) {
+        if (saved->sourceGeneration != requestedGeneration || saved->mode != requestedMode) {
             const int latestMode = saved->mode;
             saved->pending = false;
             ApplyEarTrumpetImage(image, latestMode);
@@ -599,8 +604,21 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
     auto saved = FindSavedImageSource(image);
     if (!saved) {
         g_savedImageSources.push_back(
-            { winrt::make_weak(image), image.Source(), 0, false });
+            { winrt::make_weak(image), image.Source(), 0, false, 0, 1 });
         saved = &g_savedImageSources.back();
+    }
+
+    // EarTrumpet may replace Image.Source after a wheel-volume interaction.
+    // Observe the dependency property itself so recoloring happens immediately,
+    // not only on the next background-mode refresh.
+    if (saved->sourceChangedToken == 0) {
+        const auto weak = winrt::make_weak(image);
+        saved->sourceChangedToken = image.RegisterPropertyChangedCallback(
+            Image::SourceProperty(),
+            [weak](const DependencyObject&, const DependencyProperty&) {
+                if (auto changedImage = weak.get())
+                    ApplyEarTrumpetImage(changedImage, g_nativeTrayMode);
+            });
     }
 
     // EarTrumpet can refresh its HICON as volume/mute state changes. If
@@ -616,6 +634,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved->original = currentSource;
         saved->recoloredSource = nullptr;
         saved->mode = 0;
+        ++saved->sourceGeneration;
     }
 
     if (mode == 0) {
@@ -638,10 +657,11 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
 
     saved->mode = mode;
     saved->pending = true;
+    const std::uint64_t generation = saved->sourceGeneration;
     // Render the currently displayed image without swapping the visible source.
     // A previously recolored bitmap retains the exact original alpha mask, so
     // repeated white/black transitions remain lossless and do not flash.
-    RecolorEarTrumpetImageAsync(winrt::make_weak(image), mode);
+    RecolorEarTrumpetImageAsync(winrt::make_weak(image), mode, generation);
 }
 
 
@@ -673,8 +693,19 @@ bool IsNetworkGlyph(const std::wstring& value) {
 }
 
 
+std::wstring NormalizeImeStatusText(std::wstring value) {
+    // Windows may expose the visible one-character glyph with surrounding
+    // whitespace or zero-width formatting characters in the XAML Text value.
+    value.erase(std::remove_if(value.begin(), value.end(), [](wchar_t ch) {
+        return ch == L' ' || ch == L'\\t' || ch == L'\\r' || ch == L'\\n' ||
+               ch == 0x200B || ch == 0xFEFF;
+    }), value.end());
+    return value;
+}
+
 bool IsImeStatusText(const std::wstring& value) {
-    return value == L"中" || value == L"英" || value == L"A";
+    const auto normalized = NormalizeImeStatusText(value);
+    return normalized == L"中" || normalized == L"英" || normalized == L"A";
 }
 
 bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
@@ -835,10 +866,10 @@ void ApplyNativeTrayElementsRecursive(
                 // by nextWeChat before reaching this point.
                 const double glyphWidth = framework.ActualWidth();
                 const double glyphHeight = framework.ActualHeight();
-                const bool compactImeGlyph = glyphWidth > 0.0 && glyphWidth <= 64.0 &&
-                    glyphHeight > 0.0 && glyphHeight <= 64.0;
-                const bool nativeLanguageIndicator =
-                    IsImeStatusText(value) && compactImeGlyph;
+                // Exact glyph matching is already highly selective. Do not gate
+                // on ActualWidth/Height: taskbar text can report 0 during layout
+                // or a width above 64 on scaled/multi-monitor configurations.
+                const bool nativeLanguageIndicator = IsImeStatusText(value);
                 const bool earTrumpetText = nextEarTrumpet;
                 if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
@@ -881,6 +912,7 @@ void ApplyNativeTrayElementsRecursive(
 }
 
 void ApplyNativeTrayElements(const UIElement& root, int mode) {
+    g_nativeTrayMode = mode;
     int changed = 0;
     ApplyNativeTrayElementsRecursive(
         root, 0, mode, false, false, false, false, changed);
