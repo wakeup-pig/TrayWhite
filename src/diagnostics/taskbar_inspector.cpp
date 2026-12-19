@@ -196,6 +196,9 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         return L"IME candidate";
     if (lowerClass == L"systemtray.accentbutton")
         return L"Wi-Fi candidate";
+    if (lowerClass == L"systemtray.omnibuttoncenter" ||
+        lowerClass == L"systemtray.omnibuttonright")
+        return L"Native volume candidate";
     if (lowerClass == L"systemtray.omnibutton")
         return L"Clock/Date candidate";
     if (lowerClass == L"systemtray.languagetexticoncontent" ||
