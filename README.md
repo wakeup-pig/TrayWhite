@@ -1,43 +1,52 @@
 # TrayWhite V3
 
-TrayWhite is a lightweight Windows 11 tray-appearance research utility. The target delivery is one portable `TrayWhite.exe`; no installer is produced.
+TrayWhite is a lightweight Windows 11 tray-appearance utility. Delivery is one portable `TrayWhite.exe`; no installer is generated.
 
-## Required user scope
+## Target scope
 
-Keep Windows in Light mode and adapt only these elements to the effective background behind them:
+Keep Windows in Light mode and adapt the following elements to the effective background behind them:
 
-1. Clock
-2. Date
-3. Wi-Fi
-4. Native Windows volume
-5. Chinese IME indicator
-6. WeChat input-method icon (dark surface: white ring + black center glyph; light surface: black ring + white center glyph)
-7. EarTrumpet (separate from native Windows volume)
-8. Notification-area overflow chevron
+1. Clock and date
+2. Wi-Fi / network
+3. Native Windows volume
+4. Chinese IME language indicator (preserve the visible 中/英 state)
+5. WeChat input-method icon (dark surface: white ring + black center glyph; light surface: black ring + white center glyph)
+6. EarTrumpet (separate target from native volume)
+7. Notification-area overflow chevron
 
-Battery, microphone, and unrelated third-party tray icons are out of scope. Main taskbar and overflow flyout must be evaluated independently. The final behavior must be fast, synchronized, stable, and must not break clicks or menus.
+The main taskbar and the overflow flyout are sampled independently. Battery, microphone, and unrelated third-party tray icons are out of scope.
 
-## Current implementation status — not a finished release
+## Implementation in this build
 
-Implemented:
-- Minimal Win32 tray host and Chinese context menu.
-- Single-instance guard.
-- Optional per-user startup registration (enabled on first launch).
-- Log output to the user's Downloads folder, with a temporary-folder fallback.
-- Read-only Microsoft UI Automation inspection of Explorer's main taskbar and overflow flyout. It records exposed element names, class names, control types, native handles, and bounding rectangles for engineering diagnostics.
-- CI builds a single portable EXE artifact; no setup installer or ZIP package is generated.
+- Samples taskbar and overflow surface pixels every 100 ms and applies a hysteresis-based black/white decision independently to each surface.
+- Uses Microsoft UI Automation to discover Windows 11 XAML taskbar elements, including the clock, network, volume, language indicator, and overflow chevron. The implementation recognizes the known Windows 11 classes and automation labels (for example `SystemTray.OmniButtonLeft`, `SystemTray.OmniButtonRight`, `SystemTray.AccentButton`, `SystemTray.AdaptiveTextBlock`, and `SystemTray.ChevronIconView`).
+- Creates non-activating, click-through layered overlays owned by the relevant Explorer surface. The overlay replaces only recognized target rectangles and leaves other tray icons untouched. It does not inject code into Explorer or third-party processes.
+- Renders the clock/date using the UI Automation clock string when available, preserves the current Chinese/English IME state, and draws monochrome Wi-Fi, volume, EarTrumpet, WeChat-ring, and chevron glyphs.
+- Supports Auto / Force Black / Force White in the Chinese tray menu.
+- Logs UTF-8 diagnostics to the Windows Downloads folder as `TrayWhite.log`, with a 4 MB rotation to `TrayWhite.previous.log`.
+- Builds one portable x64 executable with a static MSVC runtime. The CI artifact contains only `TrayWhite.exe`.
 
-Not implemented:
-- Actual background sampling/classification connected to live tray targets.
-- Recoloring of clock/date, Wi-Fi, native volume, Chinese IME, WeChat IME, EarTrumpet, or overflow chevron.
-- Independent adaptive color state for the main taskbar and overflow flyout.
-- Explorer restart recovery and visual restoration behavior.
+## Validation status
 
-**Do not treat this build as the requested finished utility.** UI Automation is an accessibility/inspection interface, not a general API for changing the drawing color of Explorer or another process's tray icon. Shell_NotifyIcon modifies the icon registered by the calling application; it does not provide a supported way to rewrite arbitrary third-party tray icons. Each requested target requires a separately validated implementation strategy.
+The Windows x64 build and color-policy tests pass in GitHub Actions. This is not yet a fully device-validated release: Windows taskbar accessibility trees and third-party tray labels vary by Windows build and app version. In particular, WeChat Input Method and EarTrumpet can only be targeted when their accessible name/help text is exposed. The monochrome third-party glyphs are visual replacements, not recolors of the original vendor artwork.
+
+Before calling a release complete, verify on the target Windows 11 PC:
+- black TranslucentTB taskbar and white taskbar after full-screen app transitions;
+- main taskbar and overflow flyout independently;
+- clock/date, network, volume, language indicator, WeChat IME, EarTrumpet, and chevron are each detected and aligned;
+- left/right click, hover, tooltips, context menus, and flyouts still work;
+- Explorer restart and taskbar auto-hide do not leave stale overlays.
+
+Do not treat CI success alone as proof that every target was detected on a user's desktop.
 
 ## Diagnostics
 
-Run TrayWhite and inspect `%USERPROFILE%\\Downloads\\TrayWhite.log`. The inspector periodically logs the UI Automation raw-view tree exposed for `Shell_TrayWnd` and `NotifyIconOverflowWindow`. If a surface or element is not exposed by the Windows build, the log will show that limitation.
+Run TrayWhite and inspect:
+
+- `%USERPROFILE%\\Downloads\\TrayWhite.log`
+- `%USERPROFILE%\\Downloads\\TrayWhite.previous.log` (after log rotation)
+
+The log records discovered taskbar windows, UI Automation names/classes/automation IDs/help text/bounds, surface luminance, and color-state changes.
 
 ## Build
 
