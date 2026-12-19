@@ -2,7 +2,7 @@
 
 #include <windows.h>
 #include <ole2.h>
-#include <UIAutomation.h>
+#include <UIAutomationClient.h>
 #include <atomic>
 #include <string>
 #include <thread>
