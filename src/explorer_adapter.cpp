@@ -60,6 +60,7 @@ volatile LONG g_pendingImageOperations = 0;
 volatile LONG g_modulePinScheduled = 0;
 HMODULE g_pinnedModule = nullptr;
 ULONGLONG g_lastEarTrumpetWheelTick = 0;
+volatile LONG g_forceEarTrumpetRefresh = 0;
 
 DWORD WINAPI DeferredModuleReleaseThread(void* parameter) {
     HMODULE module = static_cast<HMODULE>(parameter);
@@ -578,7 +579,7 @@ struct SavedImageSource {
 };
 std::vector<SavedImageSource> g_savedImageSources;
 
-void ApplyEarTrumpetImage(const Image& image, int mode);
+void ApplyEarTrumpetImage(const Image& image, int mode, bool forceRefresh = false);
 
 SavedImageSource* FindSavedImageSource(const Image& image) {
     const auto identity = winrt::get_abi(image);
@@ -667,7 +668,7 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
             // A newer HICON was assigned but has not completed ImageOpened yet.
             // Never capture its uninitialized/stale frame.
             if (saved->waitingForImageOpened) co_return;
-            ApplyEarTrumpetImage(image, latestMode);
+            ApplyEarTrumpetImage(image, latestMode, false);
             co_return;
         }
 
@@ -729,7 +730,7 @@ void RemoveImageTintOverlay(SavedImageSource& saved) {
     saved.mode = 0;
 }
 
-void ApplyEarTrumpetImage(const Image& image, int mode) {
+void ApplyEarTrumpetImage(const Image& image, int mode, bool forceRefresh) {
     auto saved = FindSavedImageSource(image);
     if (mode == 0) {
         if (saved) {
@@ -844,7 +845,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
                         state->waitingForImageOpened = false;
                         state->pending = false;
                         ++state->sourceGeneration;
-                        ApplyEarTrumpetImage(openedImage, g_nativeTrayMode);
+                        ApplyEarTrumpetImage(openedImage, g_nativeTrayMode, false);
                     }
                 }
             });
@@ -867,6 +868,12 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
     }
 
     saved->mode = mode;
+    if (forceRefresh) {
+        saved->recoloredSource = nullptr;
+        saved->renderedMode = 0;
+        ++saved->sourceGeneration;
+        if (saved->pending) return;
+    }
     if (saved->waitingForImageOpened) {
         if (image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
         // ImageOpened is preferred. If the shell reuses a cached source and
@@ -1268,7 +1275,9 @@ void ApplyNativeTrayElementsRecursive(
             if (!nextWeChat && nextEarTrumpet) {
                 auto image = framework.try_as<Image>();
                 if (image) {
-                    ApplyEarTrumpetImage(image, mode);
+                    ApplyEarTrumpetImage(
+                        image, mode,
+                        InterlockedCompareExchange(&g_forceEarTrumpetRefresh, 0, 0) != 0);
                     ++changed;
                 }
             }
@@ -1399,9 +1408,11 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
             *lastTick = now;
             if (auto root = weak.get()) {
                 int changed = 0;
+                InterlockedExchange(&g_forceEarTrumpetRefresh, 1);
                 ApplyNativeTrayElementsRecursive(
                     root, 0, g_nativeTrayMode,
                     false, false, false, true, false, false, changed);
+                InterlockedExchange(&g_forceEarTrumpetRefresh, 0);
             }
         });
     const winrt::event_token wheelToken{};
@@ -1760,8 +1771,15 @@ VOID CALLBACK EarTrumpetRefreshTimerProc(
     GetClassNameW(hwnd, className, ARRAYSIZE(className));
     const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
     if (wcscmp(className, L"Shell_TrayWnd") != 0 && !secondary) return;
-    Log(L"EarTrumpet wheel debounce refresh fired; rechecking the current taskbar image source.");
+    const bool forceRefresh =
+        timerId == kEarTrumpetRefreshTimer ||
+        timerId == kEarTrumpetRefreshTimer + 3 ||
+        timerId == kEarTrumpetRefreshTimer + 6 ||
+        timerId == kEarTrumpetRefreshTimer + 7;
+    if (forceRefresh) InterlockedExchange(&g_forceEarTrumpetRefresh, 1);
+    Log(L"EarTrumpet wheel debounce refresh fired; rechecking and refreshing the current taskbar image source.");
     ProbeTaskbar(hwnd, secondary, g_nativeTrayMode);
+    if (forceRefresh) InterlockedExchange(&g_forceEarTrumpetRefresh, 0);
 }
 
 } // namespace
