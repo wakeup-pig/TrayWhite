@@ -1172,7 +1172,7 @@ void ApplyNativeTrayElementsRecursive(
                 }
                 if (auto languageText = framework.try_as<TextBlock>()) {
                     ApplySavedTextForeground(languageText, mode);
-                    EnsureImeForegroundObserver(languageText);
+                    if (mode != 0) EnsureImeForegroundObserver(languageText);
                     ++changed;
                     Log(nextChevron
                         ? L"Windows chevron AdaptiveTextBlock parent TextBlock foreground updated/restored."
@@ -1198,8 +1198,8 @@ void ApplyNativeTrayElementsRecursive(
             // EarTrumpet registers a notification-area image icon. Its visible
             // pixels are rendered by SystemTray.ImageIconContent > Grid > Image,
             // so changing Foreground on a parent Control cannot recolor it.
-            // Rebuild only the identified EarTrumpet Image as a monochrome
-            // WriteableBitmap while preserving the original alpha mask.
+            // Tint only the identified EarTrumpet Image with a separate alpha-mask
+            // overlay; the Explorer-bound Image.Source is never replaced.
             if (!nextWeChat && (nextLanguageImage || nextLanguageText)) {
                 auto image = framework.try_as<Image>();
                 if (image) {
@@ -1434,7 +1434,7 @@ void ApplyImeStatusRecursive(
                     if (nextLanguageText || IsImeStatusText(visibleText) ||
                         IsImeStatusText(accessibleName)) {
                         ApplySavedTextForeground(text, mode);
-                        EnsureImeForegroundObserver(text);
+                        if (mode != 0) EnsureImeForegroundObserver(text);
                         ++matched;
                         std::wstringstream line;
                         line << L"Dedicated IME pass applied TextBlock text=\"" << visibleText
@@ -1446,7 +1446,7 @@ void ApplyImeStatusRecursive(
                 auto iconElement = framework.try_as<IconElement>();
                 if (iconElement && (nextLanguageText || nextLanguageImage)) {
                     ApplySavedIconForeground(iconElement, mode);
-                    EnsureIconForegroundObserver(iconElement);
+                    if (mode != 0) EnsureIconForegroundObserver(iconElement);
                     ++matched;
                     Log(L"Dedicated IME pass applied IconElement foreground.");
                 }
