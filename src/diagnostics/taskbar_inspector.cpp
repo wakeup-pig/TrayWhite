@@ -193,7 +193,8 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
     if (value.find(L"输入") != std::wstring::npos || value.find(L"ime") != std::wstring::npos ||
         value.find(L"input") != std::wstring::npos || value.find(L"中") != std::wstring::npos ||
         value.find(L"chinese") != std::wstring::npos || value.find(L"pinyin") != std::wstring::npos ||
-        value.find(L"拼音") != std::wstring::npos ||
+        value.find(L"拼音") != std::wstring::npos || value.find(L"英") != std::wstring::npos ||
+        value.find(L"english") != std::wstring::npos || value.find(L"eng") != std::wstring::npos ||
         value.find(L"languageinnertextblock") != std::wstring::npos ||
         lowerClass.find(L"systemtray.adaptivetextblock") == 0)
         return L"IME candidate";
@@ -247,7 +248,9 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
     double luminance = 0.0;
     const bool sampled = hint.empty() ? false : SampleLuminance(rect, luminance);
     OverlayKind overlayKind{};
-    if (ResolveOverlayKind(hint, overlayKind) &&
+    const bool emptyLanguageContainer =
+        classText.find(L"SystemTray.AdaptiveTextBlock") == 0 && nameText.empty() && helpTextValue.empty();
+    if (!emptyLanguageContainer && ResolveOverlayKind(hint, overlayKind) &&
         rect.right - rect.left >= 8 && rect.bottom - rect.top >= 8 &&
         rect.right - rect.left <= 180 && rect.bottom - rect.top <= 80) {
         const auto duplicate = std::find_if(targets.begin(), targets.end(), [&](const OverlayTarget& t) {
