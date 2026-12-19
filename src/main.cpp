@@ -731,6 +731,12 @@ constexpr wchar_t kTrayIconTargetsMappingName[] = L"Local\\TrayWhite.IconTargets
 
 TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
     TrayIconTargetRects targets{};
+    // Capture one compact UIA snapshot of the notification-area band per
+    // process run. This identifies the real localized names/AutomationIds
+    // for native network and audio controls before we add their color hooks.
+    static bool loggedNotificationBand = false;
+    RECT taskbarBounds{};
+    const bool haveTaskbarBounds = GetWindowRect(taskbar, &taskbarBounds) != FALSE;
     const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninitialize = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) {
@@ -767,6 +773,24 @@ TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
                 [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
 
             const bool validRect = rect.right > rect.left && rect.bottom > rect.top;
+            if (!loggedNotificationBand && validRect && haveTaskbarBounds &&
+                rect.right >= taskbarBounds.right - 620 &&
+                rect.left <= taskbarBounds.right + 4 &&
+                rect.bottom >= taskbarBounds.top) {
+                BSTR rawClass = nullptr;
+                BSTR rawAutomationId = nullptr;
+                element->get_CurrentClassName(&rawClass);
+                element->get_CurrentAutomationId(&rawAutomationId);
+                std::wstringstream diagnostic;
+                diagnostic << L"Tray-band UIA candidate name=\"" << OneLine(name.c_str())
+                           << L"\" class=\"" << OneLine(rawClass ? rawClass : L"")
+                           << L"\" automationId=\"" << OneLine(rawAutomationId ? rawAutomationId : L"")
+                           << L"\" rect=(" << rect.left << L"," << rect.top << L","
+                           << rect.right << L"," << rect.bottom << L")";
+                Log(diagnostic.str());
+                if (rawClass) SysFreeString(rawClass);
+                if (rawAutomationId) SysFreeString(rawAutomationId);
+            }
             if (validRect && !(targets.flags & 1) &&
                 name.find(L"eartrumpet") != std::wstring::npos) {
                 targets.earTrumpet = rect;
@@ -797,6 +821,7 @@ TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
     if (root) root->Release();
     if (automation) automation->Release();
     if (uninitialize) CoUninitialize();
+    loggedNotificationBand = true;
 
     if (targets.flags & 1) {
         std::wstringstream line;
