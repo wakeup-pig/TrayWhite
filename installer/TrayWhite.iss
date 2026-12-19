@@ -10,7 +10,7 @@ AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={autopf}\TrayWhite
 DefaultGroupName=TrayWhite
-OutputDir=dist
+OutputDir=..\dist
 OutputBaseFilename=TrayWhite_Setup
 Compression=lzma2
 SolidCompression=yes
@@ -20,7 +20,7 @@ WizardStyle=modern
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Files]
-Source: "dist\TrayWhite.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\TrayWhite.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\TrayWhite"; Filename: "{app}\{#AppExeName}"
