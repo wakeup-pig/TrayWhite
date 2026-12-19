@@ -227,20 +227,6 @@ void DrawChevron(HDC dc, int width, int height, COLORREF color) {
     DeleteObject(pen);
 }
 
-void DrawWeChat(HDC dc, int width, int height, COLORREF outer) {
-    const int diameter = std::min(width, height) * 4 / 5;
-    const int left = (width - diameter) / 2, top = (height - diameter) / 2;
-    HPEN outerPen = CreatePen(PS_SOLID, std::max(2, diameter / 12), outer);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    HGDIOBJ oldPen = SelectObject(dc, outerPen);
-    Ellipse(dc, left, top, left + diameter, top + diameter);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(outerPen);
-    const COLORREF inner = outer == RGB(255,255,255) ? RGB(0,0,0) : RGB(255,255,255);
-    RECT text{left + diameter/5, top + diameter/5, left + diameter*4/5, top + diameter*4/5};
-    DrawTextCentered(dc, L"文", text, inner, std::max(8, diameter/2), true);
-}
 
 void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
     const COLORREF fg = Foreground(target.color);
@@ -290,7 +276,6 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
                          std::max(10, glyphSize*2/3), true);
         break;
     }
-    case OverlayKind::WeChatIme: DrawWeChat(dc, glyphSize, glyphSize, fg); break;
     case OverlayKind::OverflowChevron: DrawChevron(dc, glyphSize, glyphSize, fg); break;
     case OverlayKind::ClockDate:
     case OverlayKind::WifiVolumeGroup: break;
