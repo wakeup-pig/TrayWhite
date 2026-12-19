@@ -3,7 +3,7 @@ name: Build TrayWhite (Windows x64)
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master, recovery/native-clock-run81 ]
+    branches: [ main, master, recovery/native-clock-run81, recovery/ime-eartrumpet-image-v2 ]
     tags: [ 'v*' ]
 
 jobs:
