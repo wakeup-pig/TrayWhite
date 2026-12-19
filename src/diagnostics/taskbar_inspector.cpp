@@ -253,11 +253,18 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
     if (!emptyLanguageContainer && ResolveOverlayKind(hint, overlayKind) &&
         rect.right - rect.left >= 8 && rect.bottom - rect.top >= 8 &&
         rect.right - rect.left <= 180 && rect.bottom - rect.top <= 80) {
-        const auto duplicate = std::find_if(targets.begin(), targets.end(), [&](const OverlayTarget& t) {
+        auto duplicate = std::find_if(targets.begin(), targets.end(), [&](const OverlayTarget& t) {
             return t.parent == parent && t.kind == overlayKind;
         });
         if (duplicate == targets.end()) {
             targets.push_back(OverlayTarget{parent, rect, overlayKind, surface, color, nameText});
+        } else if (overlayKind == OverlayKind::OverflowChevron) {
+            const long newArea = (rect.right - rect.left) * (rect.bottom - rect.top);
+            const long oldArea = (duplicate->screenRect.right - duplicate->screenRect.left) *
+                                 (duplicate->screenRect.bottom - duplicate->screenRect.top);
+            if (newArea > 0 && newArea < oldArea) {
+                *duplicate = OverlayTarget{parent, rect, overlayKind, surface, color, nameText};
+            }
         }
     }
 
