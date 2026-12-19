@@ -86,6 +86,7 @@ const wchar_t* ModeName() {
     }
 }
 void ApplyCurrentModeToTaskbars();
+void UpdateAdaptiveTrayIcon(Mode mode);
 
 void SetMode(Mode m) {
     g_mode = m;
