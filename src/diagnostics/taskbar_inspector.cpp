@@ -187,12 +187,14 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         value.find(L"speakers") != std::wstring::npos || value.find(L"audio") != std::wstring::npos ||
         lowerClass == L"systemtray.omnibuttoncenter")
         return L"Native volume candidate";
-    if (value.find(L"输入") != std::wstring::npos || value.find(L"ime") != std::wstring::npos ||
-        value.find(L"input") != std::wstring::npos || value.find(L"中") != std::wstring::npos ||
-        value.find(L"chinese") != std::wstring::npos || value.find(L"pinyin") != std::wstring::npos ||
-        value.find(L"拼音") != std::wstring::npos || value.find(L"英") != std::wstring::npos ||
-        value.find(L"english") != std::wstring::npos || value.find(L"eng") != std::wstring::npos ||
-        value.find(L"languageinnertextblock") != std::wstring::npos)
+    if (value.find(L"输入法") != std::wstring::npos ||
+        value.find(L"中文") != std::wstring::npos ||
+        value.find(L"chinese") != std::wstring::npos ||
+        value.find(L"pinyin") != std::wstring::npos ||
+        value.find(L"拼音") != std::wstring::npos ||
+        value.find(L"english") != std::wstring::npos ||
+        value.rfind(L"中 ", 0) == 0 || value.rfind(L"英 ", 0) == 0 ||
+        value.rfind(L"eng ", 0) == 0 || value.rfind(L"en ", 0) == 0)
         return L"IME candidate";
     if (lowerClass == L"systemtray.accentbutton")
         return L"Wi-Fi candidate";
@@ -205,7 +207,7 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         lowerClass == L"systemtray.languageimageiconcontent")
         return L"IME candidate";
     if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
-        value.find(L"clock") != std::wstring::npos || value.find(L"date") != std::wstring::npos)
+        value.find(L"clock") != std::wstring::npos)
         return L"Clock/Date candidate";
     if (lowerClass.find(L"systemtray.iconview") == 0)
         return L"System tray icon collection candidate";
