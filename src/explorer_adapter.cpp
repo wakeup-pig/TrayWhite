@@ -839,6 +839,8 @@ void ApplySavedControlForeground(const Control& control, int mode) {
     }
 }
 
+void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element);
+
 // This deliberately targets only native volume/network glyphs, the native
 // language text indicator, and the explicitly named EarTrumpet notification
 // icon. WeChat is excluded by its accessible name before descending.
