@@ -111,6 +111,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 }
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    // Keep UI Automation rectangles and screen-pixel sampling in the same physical coordinate space.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\TrayWhite.V3.Singleton");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) { if (mutex) CloseHandle(mutex); return 0; }
     WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.hInstance = instance;
