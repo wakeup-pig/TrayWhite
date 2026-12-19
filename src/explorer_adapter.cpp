@@ -979,7 +979,7 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
     const auto weak = winrt::make_weak(element);
     const auto lastTick = std::make_shared<ULONGLONG>(0);
     const auto token = element.LayoutUpdated(
-        [weak, lastTick](const FrameworkElement&,
+        [weak, lastTick](const winrt::Windows::Foundation::IInspectable&,
                          const winrt::Windows::Foundation::IInspectable&) {
             const ULONGLONG now = GetTickCount64();
             if (now - *lastTick < 120) return;
