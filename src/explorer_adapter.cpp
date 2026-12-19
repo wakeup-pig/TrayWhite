@@ -494,6 +494,11 @@ struct SavedControlForeground {
 };
 std::vector<SavedControlForeground> g_savedControlForegrounds;
 std::mutex g_savedControlForegroundsMutex;
+struct ControlForegroundObserver {
+    winrt::weak_ref<Control> element;
+    std::int64_t token = 0;
+};
+std::vector<ControlForegroundObserver> g_controlForegroundObservers;
 
 
 struct SavedImageSource {
@@ -504,6 +509,7 @@ struct SavedImageSource {
     bool pending = false;
     std::int64_t sourceChangedToken = 0;
     std::uint64_t sourceGeneration = 0;
+    bool imageOpenedRegistered = false;
 };
 std::vector<SavedImageSource> g_savedImageSources;
 
@@ -622,8 +628,35 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
     }
 
     // EarTrumpet may replace Image.Source after a wheel-volume interaction.
-    // Observe the dependency property itself so recoloring happens immediately,
-    // not only on the next background-mode refresh.
+    // Observe both the dependency property and ImageOpened: the source-change
+    // callback can run before the replacement HICON has finished loading, in
+    // which case RenderTargetBitmap.RenderAsync can capture the stale/black frame.
+    if (!saved->imageOpenedRegistered) {
+        const auto weak = winrt::make_weak(image);
+        image.ImageOpened(
+            [weak](const winrt::Windows::Foundation::IInspectable&,
+                   const winrt::Windows::UI::Xaml::RoutedEventArgs&) {
+                if (auto openedImage = weak.get()) {
+                    auto state = FindSavedImageSource(openedImage);
+                    if (!state) return;
+                    const auto current = openedImage.Source();
+                    const auto currentIdentity = current ? winrt::get_abi(current) : nullptr;
+                    const auto recoloredIdentity = state->recoloredSource
+                        ? winrt::get_abi(state->recoloredSource) : nullptr;
+                    // Ignore ImageOpened raised by TrayWhite's own monochrome
+                    // WriteableBitmap. Retry only when EarTrumpet's source is live.
+                    if (currentIdentity && currentIdentity != recoloredIdentity) {
+                        if (state->pending) {
+                            state->pending = false;
+                            ++state->sourceGeneration;
+                        }
+                        ApplyEarTrumpetImage(openedImage, g_nativeTrayMode);
+                    }
+                }
+            });
+        saved->imageOpenedRegistered = true;
+    }
+
     if (saved->sourceChangedToken == 0) {
         const auto weak = winrt::make_weak(image);
         saved->sourceChangedToken = image.RegisterPropertyChangedCallback(
@@ -839,6 +872,39 @@ void ApplySavedControlForeground(const Control& control, int mode) {
     }
 }
 
+void EnsureControlForegroundObserver(const Control& control) {
+    for (auto it = g_controlForegroundObservers.begin();
+         it != g_controlForegroundObservers.end();) {
+        auto existing = it->element.get();
+        if (!existing) {
+            it = g_controlForegroundObservers.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(existing) == winrt::get_abi(control)) return;
+        ++it;
+    }
+    const auto weak = winrt::make_weak(control);
+    const auto token = control.RegisterPropertyChangedCallback(
+        Control::ForegroundProperty(),
+        [weak](const DependencyObject&, const DependencyProperty&) {
+            if (auto current = weak.get()) {
+                const int mode = g_nativeTrayMode;
+                if (mode == 0) return;
+                const winrt::Windows::UI::Color color = mode == 1
+                    ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+                    : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+                auto brush = current.Foreground().try_as<SolidColorBrush>();
+                if (!brush || brush.Color().A != color.A ||
+                    brush.Color().R != color.R ||
+                    brush.Color().G != color.G ||
+                    brush.Color().B != color.B) {
+                    current.Foreground(SolidColorBrush(color));
+                }
+            }
+        });
+    g_controlForegroundObservers.push_back({ weak, token });
+}
+
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element);
 
 // This deliberately targets only native volume/network glyphs, the native
@@ -865,9 +931,12 @@ void ApplyNativeTrayElementsRecursive(
             // Windows 11 exposes the language switcher as
             // SystemTray.TextIconContent, not LanguageTextIconContent.
             // Only the actual 中 / 英 / A text glyph is recolored below.
-            if (ContainsInsensitive(std::wstring(className.c_str()), L"SystemTray.TextIconContent") ||
-                ContainsInsensitive(std::wstring(className.c_str()), L"TextIconContent") ||
-                ContainsInsensitive(std::wstring(name.c_str()), L"TextIconContent"))
+            // The main Windows language indicator is specifically
+            // LanguageTextIconContent > AdaptiveTextBlock#LanguageInnerTextBlock
+            // > TextBlock#InnerTextBlock. Do not classify every TextIconContent
+            // (volume/chevron/other system glyphs) as a language indicator.
+            if (ContainsInsensitive(std::wstring(className.c_str()), L"SystemTray.LanguageTextIconContent") ||
+                name == L"LanguageInnerTextBlock")
                 nextLanguageText = true;
 
             std::wstring accessibleName;
@@ -877,6 +946,26 @@ void ApplyNativeTrayElementsRecursive(
             } catch (...) {}
 
             const std::wstring frameworkName(name.c_str());
+
+            // Windows 11 exposes the actual 中 / 英 / A label on this named
+            // AdaptiveTextBlock parent. Setting only its child TextBlock was
+            // insufficient on builds where the adaptive parent reapplies its
+            // theme foreground after taskbar updates.
+            if (!nextWeChat && frameworkName == L"LanguageInnerTextBlock") {
+                if (auto languageControl = framework.try_as<Control>()) {
+                    ApplySavedControlForeground(languageControl, mode);
+                    EnsureControlForegroundObserver(languageControl);
+                    ++changed;
+                    Log(L"Windows language AdaptiveTextBlock foreground updated/restored.");
+                }
+                if (auto languageText = framework.try_as<TextBlock>()) {
+                    ApplySavedTextForeground(languageText, mode);
+                    EnsureImeForegroundObserver(languageText);
+                    ++changed;
+                    Log(L"Windows language parent TextBlock foreground updated/restored.");
+                }
+            }
+
             if (ContainsInsensitive(accessibleName, L"wechat") ||
                 ContainsInsensitive(frameworkName, L"wechat") ||
                 accessibleName.find(L"微信") != std::wstring::npos ||
@@ -918,7 +1007,9 @@ void ApplyNativeTrayElementsRecursive(
                 // Exact glyph matching is already highly selective. Do not gate
                 // on ActualWidth/Height: taskbar text can report 0 during layout
                 // or a width above 64 on scaled/multi-monitor configurations.
-                const bool nativeLanguageIndicator = IsImeStatusText(value);
+                const bool nativeLanguageIndicator =
+                    IsImeStatusText(value) ||
+                    (nextLanguageText && frameworkName == L"InnerTextBlock");
                 const bool earTrumpetText = nextEarTrumpet;
                 if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
