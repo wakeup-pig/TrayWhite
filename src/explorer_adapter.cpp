@@ -32,6 +32,8 @@ struct __declspec(uuid("905A0FEF-BC53-11DF-8C49-001E4FC686DA")) ITrayWhiteBuffer
 using winrt::Windows::UI::Xaml::FrameworkElement;
 using winrt::Windows::UI::Xaml::Controls::Control;
 using winrt::Windows::UI::Xaml::Controls::TextBlock;
+using winrt::Windows::UI::Xaml::Controls::FontIcon;
+using winrt::Windows::UI::Xaml::Controls::IconElement;
 using winrt::Windows::UI::Xaml::Media::Brush;
 using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
 using winrt::Windows::UI::Xaml::UIElement;
@@ -499,6 +501,17 @@ struct ControlForegroundObserver {
     std::int64_t token = 0;
 };
 std::vector<ControlForegroundObserver> g_controlForegroundObservers;
+struct SavedIconForeground {
+    winrt::weak_ref<IconElement> element;
+    Brush original{ nullptr };
+};
+struct IconForegroundObserver {
+    winrt::weak_ref<IconElement> element;
+    std::int64_t token = 0;
+};
+std::vector<SavedIconForeground> g_savedIconForegrounds;
+std::vector<IconForegroundObserver> g_iconForegroundObservers;
+std::mutex g_savedIconForegroundsMutex;
 
 
 struct SavedImageSource {
@@ -905,6 +918,72 @@ void EnsureControlForegroundObserver(const Control& control) {
     g_controlForegroundObservers.push_back({ weak, token });
 }
 
+void ApplySavedIconForeground(const IconElement& icon, int mode) {
+    std::lock_guard<std::mutex> lock(g_savedIconForegroundsMutex);
+    auto found = g_savedIconForegrounds.end();
+    for (auto it = g_savedIconForegrounds.begin(); it != g_savedIconForegrounds.end();) {
+        auto saved = it->element.get();
+        if (!saved) {
+            it = g_savedIconForegrounds.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(saved) == winrt::get_abi(icon)) found = it;
+        ++it;
+    }
+    if (mode == 0) {
+        if (found != g_savedIconForegrounds.end()) {
+            if (auto saved = found->element.get()) saved.Foreground(found->original);
+            g_savedIconForegrounds.erase(found);
+        }
+        return;
+    }
+    if (found == g_savedIconForegrounds.end()) {
+        g_savedIconForegrounds.push_back({ winrt::make_weak(icon), icon.Foreground() });
+    }
+    const winrt::Windows::UI::Color color = mode == 1
+        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+    auto current = icon.Foreground().try_as<SolidColorBrush>();
+    if (!current || current.Color().A != color.A ||
+        current.Color().R != color.R || current.Color().G != color.G ||
+        current.Color().B != color.B) {
+        icon.Foreground(SolidColorBrush(color));
+    }
+}
+
+void EnsureIconForegroundObserver(const IconElement& icon) {
+    for (auto it = g_iconForegroundObservers.begin();
+         it != g_iconForegroundObservers.end();) {
+        auto existing = it->element.get();
+        if (!existing) {
+            it = g_iconForegroundObservers.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(existing) == winrt::get_abi(icon)) return;
+        ++it;
+    }
+    const auto weak = winrt::make_weak(icon);
+    const auto token = icon.RegisterPropertyChangedCallback(
+        IconElement::ForegroundProperty(),
+        [weak](const DependencyObject&, const DependencyProperty&) {
+            if (auto current = weak.get()) {
+                const int mode = g_nativeTrayMode;
+                if (mode == 0) return;
+                const winrt::Windows::UI::Color color = mode == 1
+                    ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+                    : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+                auto brush = current.Foreground().try_as<SolidColorBrush>();
+                if (!brush || brush.Color().A != color.A ||
+                    brush.Color().R != color.R ||
+                    brush.Color().G != color.G ||
+                    brush.Color().B != color.B) {
+                    current.Foreground(SolidColorBrush(color));
+                }
+            }
+        });
+    g_iconForegroundObservers.push_back({ weak, token });
+}
+
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element);
 
 // This deliberately targets only native volume/network glyphs, the native
@@ -913,31 +992,28 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element);
 void ApplyNativeTrayElementsRecursive(
     const UIElement& element, int depth, int mode,
     bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
-    bool inWeChat, int& changed) {
+    bool inChevron, bool inWeChat, int& changed) {
     if (depth > 30) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
         bool nextControlCenter = inControlCenter;
         bool nextLanguageText = inLanguageText;
         bool nextEarTrumpet = inEarTrumpet;
+        bool nextChevron = inChevron;
         bool nextWeChat = inWeChat;
 
         if (framework) {
             const auto className = winrt::get_class_name(framework);
             const auto name = framework.Name();
             if (name == L"ControlCenterButton") nextControlCenter = true;
-            // Windows builds differ: LanguageTextIconContent may be exposed as
-            // either the runtime class or the FrameworkElement name.
-            // Windows 11 exposes the language switcher as
-            // SystemTray.TextIconContent, not LanguageTextIconContent.
-            // Only the actual 中 / 英 / A text glyph is recolored below.
-            // The main Windows language indicator is specifically
-            // LanguageTextIconContent > AdaptiveTextBlock#LanguageInnerTextBlock
-            // > TextBlock#InnerTextBlock. Do not classify every TextIconContent
-            // (volume/chevron/other system glyphs) as a language indicator.
-            if (ContainsInsensitive(std::wstring(className.c_str()), L"SystemTray.LanguageTextIconContent") ||
+            // Use the actual Windows 11 taskbar XAML types. The language
+            // indicator's descendants can be TextBlock OR IconElement; the
+            // overflow caret is a FontIcon/IconElement inside ChevronIconView.
+            if (className == L"SystemTray.LanguageTextIconContent" ||
                 name == L"LanguageInnerTextBlock")
                 nextLanguageText = true;
+            if (className == L"SystemTray.ChevronIconView")
+                nextChevron = true;
 
             std::wstring accessibleName;
             try {
@@ -992,6 +1068,20 @@ void ApplyNativeTrayElementsRecursive(
                 }
             }
 
+            // FontIcon, PathIcon and SymbolIcon all inherit IconElement.
+            // Windows renders the tray overflow caret and some language/EarTrumpet
+            // glyphs through IconElement.Foreground, not TextBlock.Foreground.
+            auto iconElement = framework.try_as<IconElement>();
+            if (iconElement && !nextWeChat &&
+                (nextLanguageText || nextChevron || nextEarTrumpet)) {
+                ApplySavedIconForeground(iconElement, mode);
+                EnsureIconForegroundObserver(iconElement);
+                ++changed;
+                if (nextChevron) Log(L"Windows tray overflow chevron IconElement foreground updated/restored.");
+                else if (nextLanguageText) Log(L"Windows language IconElement foreground updated/restored.");
+                else Log(L"EarTrumpet IconElement foreground updated/restored.");
+            }
+
             auto text = framework.try_as<TextBlock>();
             if (text && !nextWeChat) {
                 const std::wstring value(text.Text().c_str());
@@ -1008,11 +1098,11 @@ void ApplyNativeTrayElementsRecursive(
                 // on ActualWidth/Height: taskbar text can report 0 during layout
                 // or a width above 64 on scaled/multi-monitor configurations.
                 const bool nativeLanguageIndicator =
-                    IsImeStatusText(value) ||
-                    (nextLanguageText && frameworkName == L"InnerTextBlock");
+                    IsImeStatusText(value) || nextLanguageText;
                 const bool earTrumpetText = nextEarTrumpet;
                 if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
+                    EnsureImeForegroundObserver(text);
                     ++changed;
                     if (nativeVolumeOrNetwork) {
                         Log(IsVolumeGlyph(value)
@@ -1038,7 +1128,8 @@ void ApplyNativeTrayElementsRecursive(
             if (child) {
                 ApplyNativeTrayElementsRecursive(
                     child, depth + 1, mode, nextControlCenter,
-                    nextLanguageText, nextEarTrumpet, nextWeChat, changed);
+                    nextLanguageText, nextEarTrumpet, nextChevron,
+                    nextWeChat, changed);
             }
         }
     } catch (const winrt::hresult_error& error) {
@@ -1054,7 +1145,7 @@ void ApplyNativeTrayElementsRecursive(
 void ApplyNativeTrayElementsRecursive(
     const UIElement& element, int depth, int mode,
     bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
-    bool inWeChat, int& changed);
+    bool inChevron, bool inWeChat, int& changed);
 
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
     for (auto it = g_earTrumpetLayoutObservers.begin();
@@ -1078,14 +1169,14 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
             if (auto root = weak.get()) {
                 int changed = 0;
                 ApplyNativeTrayElementsRecursive(
-                    root, 0, g_nativeTrayMode, false, false, true, false, changed);
+                    root, 0, g_nativeTrayMode, false, false, true, false, false, changed);
             }
         });
     g_earTrumpetLayoutObservers.push_back({ weak, token });
 }
 
 void ApplyImeStatusRecursive(
-    const UIElement& element, int depth, bool inWeChat,
+    const UIElement& element, int depth, bool inWeChat, bool inLanguageText,
     int mode, int& visited, int& matched) {
     // Dedicated pass: earlier tray nodes cannot consume a shared change budget
     // and prevent the language glyph from being reached.
@@ -1094,9 +1185,14 @@ void ApplyImeStatusRecursive(
     try {
         auto framework = element.try_as<FrameworkElement>();
         bool nextWeChat = inWeChat;
+        bool nextLanguageText = inLanguageText;
         if (framework) {
             const auto name = framework.Name();
             const std::wstring frameworkName(name.c_str());
+            const auto className = winrt::get_class_name(framework);
+            if (className == L"SystemTray.LanguageTextIconContent" ||
+                frameworkName == L"LanguageInnerTextBlock")
+                nextLanguageText = true;
             std::wstring accessibleName;
             try {
                 accessibleName = winrt::Windows::UI::Xaml::Automation::
@@ -1112,18 +1208,24 @@ void ApplyImeStatusRecursive(
                 auto text = framework.try_as<TextBlock>();
                 if (text) {
                     const std::wstring visibleText(text.Text().c_str());
-                    if (IsImeStatusText(visibleText) || IsImeStatusText(accessibleName)) {
+                    if (nextLanguageText || IsImeStatusText(visibleText) ||
+                        IsImeStatusText(accessibleName)) {
                         ApplySavedTextForeground(text, mode);
                         EnsureImeForegroundObserver(text);
                         ++matched;
                         std::wstringstream line;
-                        line << L"Dedicated IME pass applied text=\"" << visibleText
+                        line << L"Dedicated IME pass applied TextBlock text=\"" << visibleText
                              << L"\" automationName=\"" << accessibleName
-                             << L"\" mode=" << mode
-                             << L" size=" << framework.ActualWidth()
-                             << L"x" << framework.ActualHeight();
+                             << L"\" mode=" << mode;
                         Log(line.str());
                     }
+                }
+                auto iconElement = framework.try_as<IconElement>();
+                if (iconElement && nextLanguageText) {
+                    ApplySavedIconForeground(iconElement, mode);
+                    EnsureIconForegroundObserver(iconElement);
+                    ++matched;
+                    Log(L"Dedicated IME pass applied IconElement foreground.");
                 }
             }
         }
@@ -1131,7 +1233,8 @@ void ApplyImeStatusRecursive(
         for (int i = 0; i < count && visited < 12000; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child)
-                ApplyImeStatusRecursive(child, depth + 1, nextWeChat, mode, visited, matched);
+                ApplyImeStatusRecursive(child, depth + 1, nextWeChat, nextLanguageText,
+                                        mode, visited, matched);
         }
     } catch (const winrt::hresult_error& error) {
         std::wstringstream line;
@@ -1146,7 +1249,7 @@ void ApplyImeStatusRecursive(
 void ApplyImeStatus(const UIElement& root, int mode) {
     int visited = 0;
     int matched = 0;
-    ApplyImeStatusRecursive(root, 0, false, mode, visited, matched);
+    ApplyImeStatusRecursive(root, 0, false, false, mode, visited, matched);
     std::wstringstream line;
     line << L"Dedicated IME pass finished: visited=" << visited
          << " matched=" << matched << " mode=" << mode;
@@ -1158,7 +1261,7 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     int changed = 0;
     ApplyImeStatus(root, mode);
     ApplyNativeTrayElementsRecursive(
-        root, 0, mode, false, false, false, false, changed);
+        root, 0, mode, false, false, false, false, false, changed);
     std::wstringstream summary;
     summary << L"Native tray targets processed/restored: " << changed
             << L" mode=" << mode;
