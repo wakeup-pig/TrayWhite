@@ -1126,7 +1126,11 @@ void CollectTaskbarGlyphs(const UIElement& element, const UIElement& rootContent
                 name == L"InputIndicator" || name == L"InputIndicatorButton")
                 include = true;
 
-            if (include && className == L"SystemTray.AdaptiveTextBlock") {
+            // Native notification-area glyphs can be hosted outside the
+            // legacy MainStack/InputIndicator branches on newer Windows builds.
+            // Match the explicit SystemTray glyph class anywhere in this taskbar
+            // XamlRoot; do not gate discovery on parent names that vary by build.
+            if (className == L"SystemTray.AdaptiveTextBlock") {
                 auto text = framework.try_as<TextBlock>();
                 if (text) {
                     if (glyphs.size() < 24) glyphs.push_back(winrt::make_weak(text));
