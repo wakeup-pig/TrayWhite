@@ -567,6 +567,7 @@ struct SavedImageSource {
     Rectangle overlay{ nullptr };
     winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
     bool opacityCaptured = false;
+    double originalOpacityValue = 1.0;
     // Legacy async-render state is retained for binary/source compatibility;
     // the active implementation no longer replaces Image.Source or starts renders.
     ImageSource recoloredSource{ nullptr };
@@ -805,7 +806,9 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
 
         parent.Children().InsertAt(index + 1, overlay);
         saved->originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
+        saved->originalOpacityValue = image.Opacity();
         saved->opacityCaptured = true;
+        overlay.Opacity(saved->originalOpacityValue);
         image.Opacity(0.0);
         saved->maskBrush = mask;
         saved->overlay = overlay;
@@ -820,8 +823,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved->overlay.HorizontalAlignment(image.HorizontalAlignment());
         saved->overlay.VerticalAlignment(image.VerticalAlignment());
         saved->overlay.Visibility(image.Visibility());
-        saved->overlay.Opacity(saved->originalOpacity == DependencyProperty::UnsetValue()
-            ? 1.0 : image.Opacity());
+        saved->overlay.Opacity(saved->originalOpacityValue);
         image.Opacity(0.0);
     }
     saved->mode = mode;
