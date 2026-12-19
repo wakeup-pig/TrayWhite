@@ -14,6 +14,7 @@ constexpr wchar_t kOverlayClass[] = L"TrayWhite.TaskbarOverlay";
 struct Entry {
     HWND hwnd{};
     OverlayTarget target{};
+    bool rendered{false};
 };
 
 struct PixelColor {
@@ -272,13 +273,13 @@ void OverlayRenderer::Update(const std::vector<OverlayTarget>& targets) noexcept
                 if (!entry.hwnd) continue;
                 g_entries.push_back(entry);
                 used.push_back(true);
-                Render(g_entries.back());
+                g_entries.back().rendered = Render(g_entries.back());
             } else {
                 const size_t index = static_cast<size_t>(it - g_entries.begin());
                 used[index] = true;
-                if (!SameTarget(it->target, target)) {
+                if (!SameTarget(it->target, target) || !it->rendered) {
                     it->target = target;
-                    Render(*it);
+                    it->rendered = Render(*it);
                 }
             }
         }
@@ -295,13 +296,13 @@ void OverlayRenderer::SetSurfaceColors(IconColor main, IconColor overflow) noexc
         const IconColor next = entry.target.surface == Surface::MainTaskbar ? main : overflow;
         if (entry.target.color != next) {
             entry.target.color = next;
-            Render(entry);
+            entry.rendered = Render(entry);
         }
     }
 }
 
 void OverlayRenderer::Refresh() noexcept {
-    for (auto& entry : g_entries) Render(entry);
+    for (auto& entry : g_entries) entry.rendered = Render(entry);
 }
 
 void OverlayRenderer::Clear() noexcept {
