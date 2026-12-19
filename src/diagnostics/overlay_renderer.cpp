@@ -281,10 +281,9 @@ bool Render(Entry& entry) {
     ReleaseDC(nullptr, screen);
     if (!updated) return false;
 
-    POINT client[2] = {{rect.left, rect.top}, {rect.right, rect.bottom}};
-    MapWindowPoints(nullptr, entry.target.parent, client, 2);
-    SetWindowPos(entry.hwnd, HWND_TOP, client[0].x, client[0].y,
-                 client[1].x - client[0].x, client[1].y - client[0].y,
+    // A popup owned by the Explorer surface stays above that surface without
+    // becoming a child window across Explorer's process/thread boundary.
+    SetWindowPos(entry.hwnd, HWND_TOP, rect.left, rect.top, width, height,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     return true;
 }
@@ -309,7 +308,7 @@ void OverlayRenderer::Update(const std::vector<OverlayTarget>& targets) noexcept
                 entry.target = target;
                 entry.hwnd = CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                    kOverlayClass, L"", WS_CHILD,
+                    kOverlayClass, L"", WS_POPUP,
                     0, 0, 1, 1, target.parent, nullptr, GetModuleHandleW(nullptr), nullptr);
                 if (!entry.hwnd) continue;
                 g_entries.push_back(entry);
