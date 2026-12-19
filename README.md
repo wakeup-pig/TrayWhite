@@ -1,52 +1,29 @@
-# TrayWhite
+# TrayWhite V3
 
-TrayWhite is a lightweight Windows 11 system-tray appearance utility.
+A clean-room Windows 11 tray appearance utility. The previous implementation has been removed from the current source tree; Git history is intentionally retained.
 
-## Project reset
+## User requirements
 
-This repository is the clean V2 development baseline. Previous implementations are intentionally not carried forward. The current code is a small, buildable Win32 foundation; it is not yet the finished tray-color adaptation product.
+- Keep Windows in Light mode; support transparent taskbars such as TranslucentTB.
+- Detect the effective background independently for the main taskbar and overflow flyout.
+- Adapt only these targets: clock/date, Wi-Fi, native Windows volume, Chinese IME indicator, EarTrumpet, and overflow chevron.
+- EarTrumpet and native Windows volume are separate targets.
+- Leave unrelated third-party icons unchanged. Battery and microphone are out of scope.
+- Auto / force white / force black modes; Auto is the default.
+- Fast, synchronized transitions without flicker or long delays.
+- Chinese tray menu, optional startup, Explorer restart recovery, and restoration on exit.
+- Logs automatically under the user's Downloads folder, with a safe fallback.
 
-## Product direction
+## Current status
 
-- Keep Windows in Light mode and remain compatible with transparent taskbars (including TranslucentTB).
-- In Auto mode, determine the effective background luminance independently for the main taskbar and each overflow flyout.
-- Adapt only explicitly supported tray targets: Windows clock/date, Wi-Fi, native volume, Chinese IME indicator, EarTrumpet icon, and the overflow chevron.
-- Treat EarTrumpet and Windows native volume as separate targets.
-- Do not recolor unlisted third-party tray icons. Battery and microphone are out of scope.
-- Provide Auto, Force White, and Force Black modes; default to Auto.
-- Keep transitions fast, synchronized, and free of visible flicker.
-- Restore modified state on exit and recover after Explorer restarts.
-- Provide a Chinese tray context menu and start-with-Windows option.
-- Write diagnostic logs under the current user's Downloads directory, with a safe fallback.
-
-## Architecture
-
-```
-src/
-  app/          Win32 process lifetime, message loop, single-instance guard
-  tray/         Tray icon and menu
-  settings/     Mode and startup preferences
-  platform/     Windows/Explorer integration adapters
-  detection/    Background luminance sampling and per-surface state
-  targets/      Explicit target adapters (native volume, IME, EarTrumpet, etc.)
-  diagnostics/  Rotating log writer (Downloads)
-tests/          Unit tests for luminance decisions and state transitions
-```
-
-Implementation rules:
-1. Prefer documented Win32 APIs; isolate undocumented Explorer/UIA behavior behind adapters.
-2. Never use one global brightness state for independent surfaces.
-3. Separate detection, decision, and target-application stages.
-4. Add target adapters incrementally and verify each on the user's Windows build.
-5. A successful CI build is not proof of correct in-session rendering.
+V3 is a new, minimal Win32 application shell plus a color-decision core and CI. It is **not yet the finished color-adaptation utility**. Explorer surface detection and each icon-target adapter must be implemented and validated on a real Windows 11 session before release.
 
 ## Build
 
-Windows 11 / Windows Server 2022 runner with CMake and MSVC:
-
 ```powershell
-cmake -S . -B build -A x64
+cmake -S . -B build -A x64 -DBUILD_TESTING=ON
 cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-GitHub Actions builds the x64 Release executable on each push and pull request.
+GitHub Actions runs the x64 build and unit tests on every push to `main`.
