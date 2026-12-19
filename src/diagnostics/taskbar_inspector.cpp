@@ -7,6 +7,7 @@
 #include <thread>
 #include <sstream>
 #include <iomanip>
+#include <cmath>
 
 #include "traywhite/diagnostics/logger.h"
 
@@ -28,6 +29,38 @@ std::wstring RectText(const RECT& r) {
     return s.str();
 }
 
+bool SampleLuminance(const RECT& r, double& luminance) {
+    const int width = r.right - r.left;
+    const int height = r.bottom - r.top;
+    if (width < 8 || height < 8) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    const POINT points[4] = {
+        {r.left + 3, r.top + 3}, {r.right - 4, r.top + 3},
+        {r.left + 3, r.bottom - 4}, {r.right - 4, r.bottom - 4}
+    };
+    double total = 0.0;
+    unsigned valid = 0;
+    for (const auto& p : points) {
+        const COLORREF pixel = GetPixel(screen, p.x, p.y);
+        if (pixel == CLR_INVALID) continue;
+        const auto linear = [](double channel) {
+            channel /= 255.0;
+            return channel <= 0.04045 ? channel / 12.92
+                                      : std::pow((channel + 0.055) / 1.055, 2.4);
+        };
+        const double rValue = linear(GetRValue(pixel));
+        const double gValue = linear(GetGValue(pixel));
+        const double bValue = linear(GetBValue(pixel));
+        total += 0.2126 * rValue + 0.7152 * gValue + 0.0722 * bValue;
+        ++valid;
+    }
+    ReleaseDC(nullptr, screen);
+    if (valid == 0) return false;
+    luminance = total / valid;
+    return true;
+}
+
 void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned depth,
                 unsigned& count, IUIAutomationTreeWalker* walker) {
     if (!element || depth > 5 || count >= 80) return;
@@ -46,11 +79,14 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     const std::wstring nameText = BstrText(name);
     const std::wstring classText = BstrText(cls);
     std::wostringstream line;
+    double luminance = 0.0;
+    const bool sampled = SampleLuminance(rect, luminance);
     line << L"UIA surface=" << surface << L" depth=" << depth
          << L" type=" << type << L" hwnd=0x" << std::hex
          << reinterpret_cast<UINT_PTR>(native) << std::dec
          << L" class='" << classText << L"' name='" << nameText
          << L"' rect=" << RectText(rect);
+    if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
     Logger::Write("UIA", line.str());
 
     if (depth == 5 || count >= 160) return;
