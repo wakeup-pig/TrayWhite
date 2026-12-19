@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
+#include <unordered_map>
+#include <functional>
 
 #include "traywhite/diagnostics/logger.h"
 
@@ -98,7 +100,7 @@ bool SampleLuminance(const RECT& r, double& luminance) {
 
 std::wstring TargetHint(const std::wstring& name, const std::wstring& className) {
     std::wstring value = name + L" " + className;
-    if (value.find(L"微信") != std::wstring::npos || value.find(L"WeChat") != std::wstring::npos)
+    if (value.find(L"微信") != std::wstring::npos || value.find(L"WeChat") != std::wstring::npos || value.find(L"wechat") != std::wstring::npos)
         return L"WeChat IME candidate";
     if (value.find(L"EarTrumpet") != std::wstring::npos || value.find(L"eartrumpet") != std::wstring::npos)
         return L"EarTrumpet candidate";
@@ -117,12 +119,14 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         return L"IME candidate";
     if (value.find(L"overflow") != std::wstring::npos || value.find(L"Overflow") != std::wstring::npos)
         return L"Overflow surface candidate";
+    if (className.find(L"SystemTray.") == 0 || className.find(L"Taskbar.") == 0)
+        return L"Windows 11 XAML taskbar candidate";
     return {};
 }
 
 void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned depth,
                 unsigned& count, IUIAutomationTreeWalker* walker) {
-    if (!element || depth > 6 || count >= 180) return;
+    if (!element || depth > 10 || count >= 700) return;
     ++count;
     BSTR name = nullptr, cls = nullptr;
     CONTROLTYPEID type = 0;
@@ -149,10 +153,10 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
     Logger::Write("UIA", line.str());
 
-    if (depth >= 6 || count >= 180) return;
+    if (depth >= 10 || count >= 700) return;
     IUIAutomationElement* child = nullptr;
     HRESULT hr = walker->GetFirstChildElement(element, &child);
-    while (SUCCEEDED(hr) && child && count < 180) {
+    while (SUCCEEDED(hr) && child && count < 700) {
         LogElement(child, surface, depth + 1, count, walker);
         IUIAutomationElement* next = nullptr;
         hr = walker->GetNextSiblingElement(child, &next);
@@ -227,7 +231,7 @@ void Worker() {
             if (!g_running.load()) break;
             ScanWindow(automation, walker, window);
         }
-        for (int i = 0; i < 50 && g_running.load(); ++i) Sleep(100);
+        for (int i = 0; i < 20 && g_running.load(); ++i) Sleep(100);
     }
     walker->Release();
     automation->Release();
