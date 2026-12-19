@@ -1,6 +1,7 @@
 #include "traywhite/diagnostics/taskbar_inspector.h"
 
 #include <windows.h>
+#include <ole2.h>
 #include <UIAutomation.h>
 #include <atomic>
 #include <string>
