@@ -233,10 +233,11 @@ void DrawWeChat(HDC dc, int width, int height, COLORREF outer) {
 
 void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
     const COLORREF fg = Foreground(target.color);
-    switch (target.kind) {
-    case OverlayKind::ClockDate: DrawClock(dc, target, width, height, fg); break;
-    case OverlayKind::Wifi: DrawWifi(dc, width, height, fg); break;
-    case OverlayKind::WifiVolumeGroup: {
+    if (target.kind == OverlayKind::ClockDate) {
+        DrawClock(dc, target, width, height, fg);
+        return;
+    }
+    if (target.kind == OverlayKind::WifiVolumeGroup) {
         const int half = width / 2;
         int saved = SaveDC(dc);
         IntersectClipRect(dc, 0, 0, half, height);
@@ -247,10 +248,20 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
         IntersectClipRect(dc, 0, 0, width - half, height);
         DrawVolume(dc, width - half, height, fg);
         RestoreDC(dc, saved);
-        break;
+        return;
     }
+
+    int glyphSize = std::min(width, height);
+    if (std::max(width, height) > glyphSize * 6 / 5) glyphSize = glyphSize * 3 / 4;
+    const int x = (width - glyphSize) / 2;
+    const int y = (height - glyphSize) / 2;
+    const int saved = SaveDC(dc);
+    SetViewportOrgEx(dc, x, y, nullptr);
+    IntersectClipRect(dc, 0, 0, glyphSize, glyphSize);
+    switch (target.kind) {
+    case OverlayKind::Wifi: DrawWifi(dc, glyphSize, glyphSize, fg); break;
     case OverlayKind::Volume:
-    case OverlayKind::EarTrumpet: DrawVolume(dc, width, height, fg); break;
+    case OverlayKind::EarTrumpet: DrawVolume(dc, glyphSize, glyphSize, fg); break;
     case OverlayKind::ChineseIme: {
         std::wstring label = target.accessibleName;
         std::wstring lower = label;
@@ -264,12 +275,16 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
         } else if (label.size() > 2) {
             label = L"中";
         }
-        DrawTextCentered(dc, label.c_str(), RECT{0,0,width,height}, fg, std::max(10, height*2/3), true);
+        DrawTextCentered(dc, label.c_str(), RECT{0,0,glyphSize,glyphSize}, fg,
+                         std::max(10, glyphSize*2/3), true);
         break;
     }
-    case OverlayKind::WeChatIme: DrawWeChat(dc, width, height, fg); break;
-    case OverlayKind::OverflowChevron: DrawChevron(dc, width, height, fg); break;
+    case OverlayKind::WeChatIme: DrawWeChat(dc, glyphSize, glyphSize, fg); break;
+    case OverlayKind::OverflowChevron: DrawChevron(dc, glyphSize, glyphSize, fg); break;
+    case OverlayKind::ClockDate:
+    case OverlayKind::WifiVolumeGroup: break;
     }
+    RestoreDC(dc, saved);
 }
 
 bool Render(Entry& entry) {
