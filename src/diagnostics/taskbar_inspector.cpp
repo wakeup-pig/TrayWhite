@@ -264,7 +264,10 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
     const std::wstring automationText = BstrText(automationId);
     const std::wstring helpTextValue = BstrText(helpText);
     const auto ownHint = TargetHint(nameText + L" " + automationText + L" " + helpTextValue, classText);
-    const auto hint = ownHint.empty() ? inheritedHint : ownHint;
+    OverlayKind ownKind{};
+    const bool ownNodeIsTarget = ResolveOverlayKind(ownHint, ownKind);
+    // Generic XAML/container hints must not break a recognized ancestor's identity.
+    const auto hint = ownNodeIsTarget ? ownHint : inheritedHint;
     const auto effectiveName = !nameText.empty() ? nameText :
         (!helpTextValue.empty() ? helpTextValue : inheritedName);
     double luminance = 0.0;
@@ -296,6 +299,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
          << L" class='" << classText << L"' automationId='" << automationText
          << L"' name='" << nameText << L"' help='" << helpTextValue
          << L"' rect=" << RectText(rect);
+    if (!ownHint.empty()) line << L" node_hint='" << ownHint << L"'";
     if (!hint.empty()) line << L" target_hint='" << hint << L"'";
     if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
     const bool taskbarNode = depth <= 2 || !hint.empty() ||
