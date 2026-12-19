@@ -13,7 +13,6 @@ enum class OverlayKind {
     Volume,
     WifiVolumeGroup,
     ChineseIme,
-    WeChatIme,
     EarTrumpet,
     OverflowChevron
 };
