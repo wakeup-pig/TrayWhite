@@ -13,6 +13,7 @@
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
@@ -619,7 +620,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
 
     saved->mode = mode;
     if (mode == 0) {
-        image.Source(saved->original);
+        if (currentIdentity != originalIdentity) image.Source(saved->original);
         saved->recoloredSource = nullptr;
         saved->pending = false;
         return;
@@ -629,9 +630,9 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
     if (saved->pending) return;
 
     saved->pending = true;
-    // Always render from the untouched original source, never from the
-    // previously recolored bitmap, so black/white switching remains lossless.
-    image.Source(saved->original);
+    // Render the currently displayed image without swapping the visible source.
+    // A previously recolored bitmap retains the exact original alpha mask, so
+    // repeated white/black transitions remain lossless and do not flash.
     RecolorEarTrumpetImageAsync(winrt::make_weak(image), mode);
 }
 
