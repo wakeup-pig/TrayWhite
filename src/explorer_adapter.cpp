@@ -1447,9 +1447,11 @@ void RegisterEarTrumpetWheelObserver(const FrameworkElement& element) {
             g_lastEarTrumpetWheelTick = now;
             if (auto root = weak.get()) {
                 int changed = 0;
+                InterlockedExchange(&g_forceEarTrumpetRefresh, 1);
                 ApplyNativeTrayElementsRecursive(
                     root, 0, g_nativeTrayMode,
                     false, false, false, true, false, false, changed);
+                InterlockedExchange(&g_forceEarTrumpetRefresh, 0);
             }
             ScheduleEarTrumpetDelayedRefresh();
         });
