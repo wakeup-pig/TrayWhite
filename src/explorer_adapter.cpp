@@ -852,6 +852,22 @@ bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
     return !lowerNeedle.empty() && value.find(lowerNeedle) != std::wstring::npos;
 }
 
+bool HasNamedAncestor(const FrameworkElement& element, const wchar_t* targetName) {
+    try {
+        DependencyObject parent = VisualTreeHelper::GetParent(element);
+        for (int depth = 0; parent && depth < 16; ++depth) {
+            auto framework = parent.try_as<FrameworkElement>();
+            if (framework) {
+                if (framework.Name() == targetName) return true;
+                if (winrt::get_class_name(framework) == L"SystemTray.IconView")
+                    return false;
+            }
+            parent = VisualTreeHelper::GetParent(parent);
+        }
+    } catch (...) {}
+    return false;
+}
+
 void ApplySavedTextForeground(const TextBlock& text, int mode) {
     std::lock_guard<std::mutex> lock(g_savedForegroundsMutex);
     if (mode == 0) {
@@ -1090,10 +1106,13 @@ void ApplyNativeTrayElementsRecursive(
             // Use the actual Windows 11 taskbar XAML types. The language
             // indicator's descendants can be TextBlock OR IconElement; the
             // overflow caret is a FontIcon/IconElement inside ChevronIconView.
+            const bool insideImeStack = HasNamedAncestor(framework, L"NonActivatableStack");
             if (className == L"SystemTray.LanguageTextIconContent" ||
-                name == L"LanguageInnerTextBlock")
+                name == L"LanguageInnerTextBlock" ||
+                (insideImeStack && className == L"SystemTray.TextIconContent"))
                 nextLanguageText = true;
-            if (className == L"SystemTray.LanguageImageIconContent")
+            if (className == L"SystemTray.LanguageImageIconContent" ||
+                (insideImeStack && className == L"SystemTray.ImageIconContent"))
                 nextLanguageImage = true;
             if (className == L"SystemTray.ChevronIconView")
                 nextChevron = true;
@@ -1360,10 +1379,13 @@ void ApplyImeStatusRecursive(
             const auto name = framework.Name();
             const std::wstring frameworkName(name.c_str());
             const auto className = winrt::get_class_name(framework);
+            const bool insideImeStack = HasNamedAncestor(framework, L"NonActivatableStack");
             if (className == L"SystemTray.LanguageTextIconContent" ||
-                frameworkName == L"LanguageInnerTextBlock")
+                frameworkName == L"LanguageInnerTextBlock" ||
+                (insideImeStack && className == L"SystemTray.TextIconContent"))
                 nextLanguageText = true;
-            if (className == L"SystemTray.LanguageImageIconContent")
+            if (className == L"SystemTray.LanguageImageIconContent" ||
+                (insideImeStack && className == L"SystemTray.ImageIconContent"))
                 nextLanguageImage = true;
             std::wstring accessibleName;
             try {
