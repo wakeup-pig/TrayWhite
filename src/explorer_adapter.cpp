@@ -10,6 +10,7 @@
 #include <sstream>
 #include <vector>
 #include <mutex>
+#include <memory>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
@@ -49,6 +50,18 @@ constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand
 
 struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
 int g_nativeTrayMode = 2;
+
+struct ImeForegroundObserver {
+    winrt::weak_ref<TextBlock> element;
+    std::int64_t token = 0;
+};
+std::vector<ImeForegroundObserver> g_imeForegroundObservers;
+
+struct EarTrumpetLayoutObserver {
+    winrt::weak_ref<FrameworkElement> element;
+    winrt::event_token token{};
+};
+std::vector<EarTrumpetLayoutObserver> g_earTrumpetLayoutObservers;
 std::vector<SavedForeground> g_savedForegrounds;
 std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
@@ -749,6 +762,28 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
     }
 }
 
+void EnsureImeForegroundObserver(const TextBlock& text) {
+    for (auto it = g_imeForegroundObservers.begin(); it != g_imeForegroundObservers.end();) {
+        auto existing = it->element.get();
+        if (!existing) {
+            it = g_imeForegroundObservers.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(existing) == winrt::get_abi(text)) return;
+        ++it;
+    }
+    const auto weak = winrt::make_weak(text);
+    const auto token = text.RegisterPropertyChangedCallback(
+        TextBlock::ForegroundProperty(),
+        [weak](const DependencyObject&, const DependencyProperty&) {
+            if (auto current = weak.get()) {
+                const int mode = g_nativeTrayMode;
+                if (mode != 0) ApplySavedTextForeground(current, mode);
+            }
+        });
+    g_imeForegroundObservers.push_back({ weak, token });
+}
+
 void ApplySavedControlForeground(const Control& control, int mode) {
     std::lock_guard<std::mutex> lock(g_savedControlForegroundsMutex);
     if (mode == 0) {
@@ -839,6 +874,7 @@ void ApplyNativeTrayElementsRecursive(
                 (ContainsInsensitive(accessibleName, L"eartrumpet") ||
                  ContainsInsensitive(frameworkName, L"eartrumpet"))) {
                 nextEarTrumpet = true;
+                RegisterEarTrumpetLayoutObserver(framework);
             }
 
             // EarTrumpet registers a notification-area image icon. Its visible
@@ -911,6 +947,39 @@ void ApplyNativeTrayElementsRecursive(
     }
 }
 
+void ApplyNativeTrayElementsRecursive(
+    const UIElement& element, int depth, int mode,
+    bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
+    bool inWeChat, int& changed);
+
+void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
+    for (auto it = g_earTrumpetLayoutObservers.begin();
+         it != g_earTrumpetLayoutObservers.end();) {
+        auto existing = it->element.get();
+        if (!existing) {
+            it = g_earTrumpetLayoutObservers.erase(it);
+            continue;
+        }
+        if (winrt::get_abi(existing) == winrt::get_abi(element)) return;
+        ++it;
+    }
+    const auto weak = winrt::make_weak(element);
+    const auto lastTick = std::make_shared<ULONGLONG>(0);
+    const auto token = element.LayoutUpdated(
+        [weak, lastTick](const winrt::Windows::Foundation::IInspectable&,
+                         const winrt::Windows::Foundation::IInspectable&) {
+            const ULONGLONG now = GetTickCount64();
+            if (now - *lastTick < 120) return;
+            *lastTick = now;
+            if (auto root = weak.get()) {
+                int changed = 0;
+                ApplyNativeTrayElementsRecursive(
+                    root, 0, g_nativeTrayMode, false, false, true, false, changed);
+            }
+        });
+    g_earTrumpetLayoutObservers.push_back({ weak, token });
+}
+
 void ApplyImeStatusRecursive(
     const UIElement& element, int depth, bool inWeChat,
     int mode, int& visited, int& matched) {
@@ -941,6 +1010,7 @@ void ApplyImeStatusRecursive(
                     const std::wstring visibleText(text.Text().c_str());
                     if (IsImeStatusText(visibleText) || IsImeStatusText(accessibleName)) {
                         ApplySavedTextForeground(text, mode);
+                        EnsureImeForegroundObserver(text);
                         ++matched;
                         std::wstringstream line;
                         line << L"Dedicated IME pass applied text=\"" << visibleText
