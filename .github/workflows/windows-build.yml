@@ -21,15 +21,36 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test color policy
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: Stage portable app
+      - name: Stage application
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build/Release/TrayWhite.exe dist/TrayWhite.exe
-      - name: Upload EXE
+          @'
+          TrayWhite 0.3.0
+          This build includes the tray host, startup registration and logging.
+          Automatic recoloring of Windows and third-party tray surfaces is not implemented yet.
+          '@ | Set-Content dist/README.txt -Encoding UTF8
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\TrayWhite.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          if (!(Test-Path dist\TrayWhite_Setup.exe)) { throw "Installer missing" }
+      - name: Create full ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\TrayWhite.exe,dist\TrayWhite_Setup.exe,dist\README.txt -DestinationPath dist\TrayWhite_Full.zip -Force
+      - name: Upload complete package
         uses: actions/upload-artifact@v4
         with:
-          name: TrayWhite-V3-x64
-          path: dist/TrayWhite.exe
+          name: TrayWhite-Full-Windows-x64
+          path: |
+            dist/TrayWhite_Setup.exe
+            dist/TrayWhite_Full.zip
+            dist/TrayWhite.exe
+            dist/README.txt
           if-no-files-found: error
           retention-days: 14
