@@ -61,43 +61,40 @@ void DeactivateStaleRuntimeAdapters(const std::wstring& runtimeFolder) {
     HANDLE search = FindFirstFileW(pattern.c_str(), &findData);
     if (search == INVALID_HANDLE_VALUE) return;
 
-    HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
     std::vector<HWND> taskbars;
+    HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (primary) taskbars.push_back(primary);
     HWND after = nullptr;
     while ((after = FindWindowExW(nullptr, after, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr)
         taskbars.push_back(after);
 
-    for (const auto& taskbar : taskbars) {
-        DWORD processId = 0;
-        const DWORD threadId = GetWindowThreadProcessId(taskbar, &processId);
-        if (!threadId || !processId) continue;
-        for (const auto& ignored : {0}) {
-            (void)ignored;
-        }
-        const std::wstring path = runtimeFolder + L"\\" + findData.cFileName;
-        HMODULE oldAdapter = LoadLibraryW(path.c_str());
-        if (!oldAdapter) continue;
-        auto oldHook = reinterpret_cast<HOOKPROC>(
-            GetProcAddress(oldAdapter, "TrayWhiteExplorerHook"));
-        if (oldHook) {
-            HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, oldHook, oldAdapter, threadId);
-            if (hook) {
-                DWORD_PTR result = 0;
-                const BOOL sent = SendMessageTimeoutW(
-                    taskbar, resetMessage, 0, 0,
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &result);
-                Log(sent
-                    ? L"Previous TrayWhite adapter received a restore-only command."
-                    : L"Previous TrayWhite adapter restore command timed out.");
-                UnhookWindowsHookEx(hook);
-            }
-        }
-        FreeLibrary(oldAdapter);
-    }
-
     do {
         const std::wstring path = runtimeFolder + L"\\" + findData.cFileName;
+        HMODULE oldAdapter = LoadLibraryW(path.c_str());
+        if (oldAdapter) {
+            auto oldHook = reinterpret_cast<HOOKPROC>(
+                GetProcAddress(oldAdapter, "TrayWhiteExplorerHook"));
+            if (oldHook) {
+                for (const auto& taskbar : taskbars) {
+                    DWORD processId = 0;
+                    const DWORD threadId = GetWindowThreadProcessId(taskbar, &processId);
+                    if (!threadId || !processId) continue;
+                    HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, oldHook, oldAdapter, threadId);
+                    if (!hook) continue;
+                    DWORD_PTR result = 0;
+                    const BOOL sent = SendMessageTimeoutW(
+                        taskbar, resetMessage, 0, 0,
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &result);
+                    Log(sent
+                        ? L"Previous TrayWhite adapter received a restore-only command."
+                        : L"Previous TrayWhite adapter restore command timed out.");
+                    UnhookWindowsHookEx(hook);
+                }
+            }
+            FreeLibrary(oldAdapter);
+        }
+        // A pinned copy may still be mapped in Explorer; DeleteFile then safely
+        // fails and the next launch will retry after Explorer releases the image.
         DeleteFileW(path.c_str());
     } while (FindNextFileW(search, &findData));
     FindClose(search);
