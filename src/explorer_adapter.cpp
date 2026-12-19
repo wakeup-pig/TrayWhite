@@ -1556,7 +1556,6 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     if (code >= 0 && lParam) {
         const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
         static const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
-        static ULONGLONG lastInteractionProbe = 0;
         if (probeMessage && call->message == probeMessage) {
             InterlockedExchange(&g_lastRequestedMode, static_cast<LONG>(call->wParam));
             DWORD processId = 0;
@@ -1572,20 +1571,17 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                    (call->message == WM_LBUTTONDOWN || call->message == WM_LBUTTONUP ||
                     call->message == WM_POINTERDOWN || call->message == WM_POINTERUP ||
                     call->message == WM_KEYUP)) {
-            const ULONGLONG now = GetTickCount64();
-            if (now - lastInteractionProbe >= 80) {
-                HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
-                HWND secondary = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr);
-                const DWORD thread = GetWindowThreadProcessId(call->hwnd, nullptr);
-                HWND root = primary && GetWindowThreadProcessId(primary, nullptr) == thread ? primary :
-                    (secondary && GetWindowThreadProcessId(secondary, nullptr) == thread ? secondary : nullptr);
-                if (root) {
-                    lastInteractionProbe = now;
-                    PostMessageW(root, probeMessage,
-                        static_cast<WPARAM>(InterlockedCompareExchange(&g_lastRequestedMode, 0, 0)), 0);
-                    SetTimer(root, 0x7F31, 140, DelayedTaskbarReprobe);
-                    SetTimer(root, 0x7F32, 360, DelayedTaskbarReprobe);
-                }
+            HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
+            HWND secondary = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr);
+            const DWORD thread = GetWindowThreadProcessId(call->hwnd, nullptr);
+            HWND root = primary && GetWindowThreadProcessId(primary, nullptr) == thread ? primary :
+                (secondary && GetWindowThreadProcessId(secondary, nullptr) == thread ? secondary : nullptr);
+            if (root) {
+                // Coalesce press/release and popup-layout notifications into one
+                // post-interaction probe. Repeated immediate + 140/360 ms probes
+                // used to reassign the same XAML properties while the overflow
+                // flyout was opening, which could flash the IME glyph.
+                SetTimer(root, 0x7F31, 120, DelayedTaskbarReprobe);
             }
         }
     }
