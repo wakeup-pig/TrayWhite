@@ -331,7 +331,8 @@ void Worker() {
         for (const auto& window : windows) {
             signature << reinterpret_cast<UINT_PTR>(window.hwnd) << L":" << window.className
                       << L":" << window.rect.left << L"," << window.rect.top << L","
-                      << window.rect.right << L"," << window.rect.bottom << L";";
+                      << window.rect.right << L"," << window.rect.bottom
+                      << L":visible=" << (IsWindowVisible(window.hwnd) ? 1 : 0) << L";";
         }
         const auto currentSignature = signature.str();
         if (currentSignature != previousSignature) {
