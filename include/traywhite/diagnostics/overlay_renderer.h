@@ -11,6 +11,7 @@ enum class OverlayKind {
     ClockDate,
     Wifi,
     Volume,
+    WifiVolumeGroup,
     ChineseIme,
     WeChatIme,
     EarTrumpet,
