@@ -302,7 +302,7 @@ void Worker() {
                                 window.className == L"Shell_SecondaryTrayWnd";
             const bool isOverflow = window.className == L"NotifyIconOverflowWindow" ||
                                     window.className == L"TopLevelWindowForOverflowXamlIsland";
-            if (!isMain && !isOverflow) continue;
+            if ((!isMain && !isOverflow) || !IsWindowVisible(window.hwnd)) continue;
             double luminance = 0.0;
             const Surface surface = isMain ? Surface::MainTaskbar : Surface::OverflowFlyout;
             if (!SampleSurfaceLuminance(window.rect, surface, luminance)) continue;
