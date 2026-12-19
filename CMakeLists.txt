@@ -11,7 +11,7 @@ target_compile_features(TrayWhite PRIVATE cxx_std_20)
 target_compile_definitions(TrayWhite PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
   target_compile_options(TrayWhite PRIVATE /W4 /permissive- /EHsc /utf-8 /O2)
-  target_link_libraries(TrayWhite PRIVATE user32 shell32 advapi32 gdi32)
+  target_link_libraries(TrayWhite PRIVATE user32 shell32 advapi32 gdi32 ole32)
 endif()
 
 include(CTest)
