@@ -62,8 +62,8 @@ COLORREF Mix(COLORREF a, COLORREF b, double t) {
 bool ReadBackgroundCorners(const RECT& r, COLORREF (&corners)[4]) {
     HDC screen = GetDC(nullptr);
     if (!screen) return false;
-    const int x0 = r.left - 2, x1 = r.right + 1;
-    const int y0 = r.top - 2, y1 = r.bottom + 1;
+    const int x0 = r.left + 2, x1 = r.right - 3;
+    const int y0 = r.top + 2, y1 = r.bottom - 3;
     const POINT p[4] = {{x0,y0},{x1,y0},{x0,y1},{x1,y1}};
     unsigned count = 0;
     unsigned red = 0, green = 0, blue = 0;
@@ -237,6 +237,7 @@ bool Render(Entry& entry) {
     info.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
     HDC screen = GetDC(nullptr);
+    if (!screen) return false;
     HDC memory = CreateCompatibleDC(screen);
     HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!memory || !bitmap || !bits) {
