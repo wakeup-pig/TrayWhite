@@ -16,11 +16,13 @@
 
 #include "traywhite/diagnostics/logger.h"
 #include "traywhite/core/color_policy.h"
+#include "traywhite/diagnostics/overlay_renderer.h"
 
 namespace traywhite {
 namespace {
 std::atomic_bool g_running{false};
 std::thread g_worker;
+HWND g_owner = nullptr;
 
 struct WindowRecord {
     HWND hwnd{};
@@ -187,8 +189,20 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
     return {};
 }
 
-void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned depth,
-                unsigned& count, IUIAutomationTreeWalker* walker) {
+bool ResolveOverlayKind(const std::wstring& hint, OverlayKind& kind) {
+    if (hint == L"WeChat IME candidate") { kind = OverlayKind::WeChatIme; return true; }
+    if (hint == L"EarTrumpet candidate") { kind = OverlayKind::EarTrumpet; return true; }
+    if (hint == L"Overflow chevron candidate") { kind = OverlayKind::OverflowChevron; return true; }
+    if (hint == L"Clock/Date candidate") { kind = OverlayKind::ClockDate; return true; }
+    if (hint == L"Wi-Fi candidate") { kind = OverlayKind::Wifi; return true; }
+    if (hint == L"Native volume candidate") { kind = OverlayKind::Volume; return true; }
+    if (hint == L"IME candidate") { kind = OverlayKind::ChineseIme; return true; }
+    return false;
+}
+
+void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surface surface,
+                IconColor color, HWND parent, unsigned depth, unsigned& count,
+                IUIAutomationTreeWalker* walker, std::vector<OverlayTarget>& targets) {
     if (!element || depth > 10 || count >= 700) return;
     ++count;
     BSTR name = nullptr, cls = nullptr, automationId = nullptr, helpText = nullptr;
@@ -209,9 +223,20 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     const auto hint = TargetHint(nameText + L" " + automationText + L" " + helpTextValue, classText);
     double luminance = 0.0;
     const bool sampled = hint.empty() ? false : SampleLuminance(rect, luminance);
+    OverlayKind overlayKind{};
+    if (ResolveOverlayKind(hint, overlayKind) &&
+        rect.right - rect.left >= 8 && rect.bottom - rect.top >= 8 &&
+        rect.right - rect.left <= 180 && rect.bottom - rect.top <= 80) {
+        const auto duplicate = std::find_if(targets.begin(), targets.end(), [&](const OverlayTarget& t) {
+            return t.parent == parent && t.kind == overlayKind;
+        });
+        if (duplicate == targets.end()) {
+            targets.push_back(OverlayTarget{parent, rect, overlayKind, surface, color, nameText});
+        }
+    }
 
     std::wostringstream line;
-    line << L"UIA surface=" << surface << L" depth=" << depth
+    line << L"UIA surface=" << surfaceName << L" depth=" << depth
          << L" type=" << type << L" hwnd=0x" << std::hex
          << reinterpret_cast<UINT_PTR>(nativeHandle) << std::dec
          << L" class='" << classText << L"' automationId='" << automationText
@@ -227,7 +252,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     IUIAutomationElement* child = nullptr;
     HRESULT hr = walker->GetFirstChildElement(element, &child);
     while (SUCCEEDED(hr) && child && count < 700) {
-        LogElement(child, surface, depth + 1, count, walker);
+        LogElement(child, surfaceName, surface, color, parent, depth + 1, count, walker, targets);
         IUIAutomationElement* next = nullptr;
         hr = walker->GetNextSiblingElement(child, &next);
         child->Release();
@@ -237,7 +262,8 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
 }
 
 void ScanWindow(IUIAutomation* automation, IUIAutomationTreeWalker* walker,
-                const WindowRecord& window) {
+                const WindowRecord& window, Surface surface, IconColor color,
+                std::vector<OverlayTarget>& targets) {
     IUIAutomationElement* root = nullptr;
     const HRESULT hr = automation->ElementFromHandle(window.hwnd, &root);
     if (FAILED(hr) || !root) {
@@ -245,7 +271,7 @@ void ScanWindow(IUIAutomation* automation, IUIAutomationTreeWalker* walker,
         return;
     }
     unsigned count = 0;
-    LogElement(root, window.className.c_str(), 0, count, walker);
+    LogElement(root, window.className.c_str(), surface, color, window.hwnd, 0, count, walker, targets);
     root->Release();
 }
 
@@ -325,14 +351,27 @@ void Worker() {
                 Logger::Write("COLOR", std::wstring(isMain ? L"Main taskbar -> " : L"Overflow flyout -> ") +
                     (decided == IconColor::White ? L"WHITE" : L"BLACK") +
                     L" (luminance=" + std::to_wstring(luminance) + L")");
+                if (g_owner) PostMessageW(g_owner, kTrayWhiteColorsMessage,
+                    static_cast<WPARAM>(mainColor), static_cast<LPARAM>(overflowColor));
             }
         }
 
         const ULONGLONG now = GetTickCount64();
         if (now >= nextUiScan) {
+            std::vector<OverlayTarget> targets;
             for (const auto& window : windows) {
                 if (!g_running.load()) break;
-                if (IsAutomationRoot(window.className)) ScanWindow(automation, walker, window);
+                if (!IsAutomationRoot(window.className)) continue;
+                const bool isMain = window.className == L"Shell_TrayWnd" ||
+                                    window.className == L"Shell_SecondaryTrayWnd";
+                const Surface surface = isMain ? Surface::MainTaskbar : Surface::OverflowFlyout;
+                const IconColor color = isMain ? mainColor : overflowColor;
+                ScanWindow(automation, walker, window, surface, color, targets);
+            }
+            if (g_owner) {
+                auto* payload = new (std::nothrow) std::vector<OverlayTarget>(std::move(targets));
+                if (payload && !PostMessageW(g_owner, kTrayWhiteTargetsMessage, 0,
+                                             reinterpret_cast<LPARAM>(payload))) delete payload;
             }
             nextUiScan = now + 2000;
         }
@@ -346,7 +385,8 @@ void Worker() {
 
 } // namespace
 
-void TaskbarInspector::Start() noexcept {
+void TaskbarInspector::Start(HWND owner) noexcept {
+    g_owner = owner;
     bool expected = false;
     if (!g_running.compare_exchange_strong(expected, true)) return;
     try {
@@ -360,5 +400,6 @@ void TaskbarInspector::Start() noexcept {
 void TaskbarInspector::Stop() noexcept {
     g_running = false;
     if (g_worker.joinable()) g_worker.join();
+    g_owner = nullptr;
 }
 }
