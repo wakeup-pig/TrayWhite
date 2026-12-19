@@ -127,7 +127,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         traywhite::TaskbarInspector::Stop();
         traywhite::OverlayRenderer::Clear();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
-        if (g_nid.hIcon) DestroyIcon(g_nid.hIcon);
         traywhite::Logger::Write("INFO", L"TrayWhite stopped.");
         PostQuitMessage(0); return 0;
     }
