@@ -103,7 +103,7 @@ struct EarTrumpetLayoutObserver {
 std::vector<EarTrumpetLayoutObserver> g_earTrumpetLayoutObservers;
 struct EarTrumpetWheelObserver {
     winrt::weak_ref<FrameworkElement> element;
-    winrt::event_token token{};
+    winrt::Windows::UI::Xaml::Input::PointerEventHandler handler{ nullptr };
 };
 std::vector<EarTrumpetWheelObserver> g_earTrumpetWheelObservers;
 std::vector<SavedForeground> g_savedForegrounds;
@@ -1112,6 +1112,7 @@ void ApplyNativeTrayElementsRecursive(
             // theme foreground after taskbar updates.
             if (!nextWeChat &&
                 (frameworkName == L"LanguageInnerTextBlock" ||
+                 className == L"SystemTray.LanguageTextIconContent" ||
                  (nextChevron && frameworkName == L"Base"))) {
                 if (auto languageControl = framework.try_as<Control>()) {
                     ApplySavedControlForeground(languageControl, mode);
@@ -1173,7 +1174,7 @@ void ApplyNativeTrayElementsRecursive(
             // glyphs through IconElement.Foreground, not TextBlock.Foreground.
             auto iconElement = framework.try_as<IconElement>();
             if (iconElement && !nextWeChat &&
-                (nextLanguageText || nextChevron || nextEarTrumpet)) {
+                (nextLanguageText || nextLanguageImage || nextChevron || nextEarTrumpet)) {
                 ApplySavedIconForeground(iconElement, mode);
                 EnsureIconForegroundObserver(iconElement);
                 ++changed;
@@ -1258,9 +1259,9 @@ void ScheduleEarTrumpetDelayedRefresh() {
     if (g_nativeTrayMode == 0) return;
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!taskbar) return;
-    SetTimer(taskbar, kEarTrumpetRefreshTimer, 70, EarTrumpetRefreshTimerProc);
-    SetTimer(taskbar, kEarTrumpetRefreshTimer + 1, 190, EarTrumpetRefreshTimerProc);
-    SetTimer(taskbar, kEarTrumpetRefreshTimer + 2, 420, EarTrumpetRefreshTimerProc);
+    constexpr UINT delays[] = { 60, 130, 220, 330, 470, 650, 900, 1250 };
+    for (UINT i = 0; i < ARRAYSIZE(delays); ++i)
+        SetTimer(taskbar, kEarTrumpetRefreshTimer + i, delays[i], EarTrumpetRefreshTimerProc);
 }
 
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
@@ -1322,7 +1323,7 @@ void RegisterEarTrumpetWheelObserver(const FrameworkElement& element) {
         ++it;
     }
     const auto weak = winrt::make_weak(element);
-    const auto token = element.PointerWheelChanged(
+    const winrt::Windows::UI::Xaml::Input::PointerEventHandler handler(
         [weak](const winrt::Windows::Foundation::IInspectable&,
                const winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs&) {
             if (g_nativeTrayMode == 0) return;
@@ -1337,7 +1338,10 @@ void RegisterEarTrumpetWheelObserver(const FrameworkElement& element) {
             }
             ScheduleEarTrumpetDelayedRefresh();
         });
-    g_earTrumpetWheelObservers.push_back({ weak, token });
+    element.AddHandler(
+        winrt::Windows::UI::Xaml::UIElement::PointerWheelChangedEvent(),
+        winrt::box_value(handler), true);
+    g_earTrumpetWheelObservers.push_back({ weak, handler });
 }
 
 void ApplyImeStatusRecursive(
@@ -1389,7 +1393,7 @@ void ApplyImeStatusRecursive(
                     }
                 }
                 auto iconElement = framework.try_as<IconElement>();
-                if (iconElement && nextLanguageText) {
+                if (iconElement && (nextLanguageText || nextLanguageImage)) {
                     ApplySavedIconForeground(iconElement, mode);
                     EnsureIconForegroundObserver(iconElement);
                     ++matched;
@@ -1552,9 +1556,8 @@ void CleanupAdapterCallbacks(HWND taskbarWindow) {
     g_nativeTrayMode = 0;
 
     if (taskbarWindow && IsWindow(taskbarWindow)) {
-        KillTimer(taskbarWindow, kEarTrumpetRefreshTimer);
-        KillTimer(taskbarWindow, kEarTrumpetRefreshTimer + 1);
-        KillTimer(taskbarWindow, kEarTrumpetRefreshTimer + 2);
+        for (UINT i = 0; i < 8; ++i)
+            KillTimer(taskbarWindow, kEarTrumpetRefreshTimer + i);
     }
 
     for (auto& observer : g_imeForegroundObservers) {
@@ -1597,7 +1600,11 @@ void CleanupAdapterCallbacks(HWND taskbarWindow) {
 
     for (auto& observer : g_earTrumpetWheelObservers) {
         if (auto element = observer.element.get()) {
-            try { element.PointerWheelChanged(observer.token); } catch (...) {}
+            try {
+                element.RemoveHandler(
+                    winrt::Windows::UI::Xaml::UIElement::PointerWheelChangedEvent(),
+                    winrt::box_value(observer.handler));
+            } catch (...) {}
         }
     }
     g_earTrumpetWheelObservers.clear();
