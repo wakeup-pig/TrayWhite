@@ -4,9 +4,12 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <mutex>
 
 namespace traywhite {
 void Logger::Write(std::string_view level, std::wstring_view message) noexcept {
+    static std::mutex logMutex;
+    std::lock_guard<std::mutex> lock(logMutex);
     try {
         PWSTR downloads = nullptr;
         std::filesystem::path folder;
