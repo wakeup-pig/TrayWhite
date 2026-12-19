@@ -297,7 +297,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
 }
 
 void ScanWindow(IUIAutomation* automation, IUIAutomationTreeWalker* walker,
-                const WindowRecord& window, Surface surface, IconColor color,
+                const WindowRecord& window, HWND overlayParent, Surface surface, IconColor color,
                 std::vector<OverlayTarget>& targets) {
     IUIAutomationElement* root = nullptr;
     const HRESULT hr = automation->ElementFromHandle(window.hwnd, &root);
@@ -306,7 +306,7 @@ void ScanWindow(IUIAutomation* automation, IUIAutomationTreeWalker* walker,
         return;
     }
     unsigned count = 0;
-    LogElement(root, window.className.c_str(), surface, color, window.hwnd, 0, count, walker, targets);
+    LogElement(root, window.className.c_str(), surface, color, overlayParent, 0, count, walker, targets);
     root->Release();
 }
 
@@ -368,10 +368,14 @@ void Worker() {
             nextUiScan = 0;
         }
 
-        const bool hasVisibleNotifyOverflow = std::any_of(windows.begin(), windows.end(),
-            [](const WindowRecord& w) {
-                return w.className == L"NotifyIconOverflowWindow" && IsWindowVisible(w.hwnd);
-            });
+        HWND visibleNotifyOverflow = nullptr;
+        for (const auto& candidate : windows) {
+            if (candidate.className == L"NotifyIconOverflowWindow" && IsWindowVisible(candidate.hwnd)) {
+                visibleNotifyOverflow = candidate.hwnd;
+                break;
+            }
+        }
+        const bool hasVisibleNotifyOverflow = visibleNotifyOverflow != nullptr;
         for (const auto& window : windows) {
             const bool isMain = window.className == L"Shell_TrayWnd" ||
                                 window.className == L"Shell_SecondaryTrayWnd";
@@ -404,14 +408,15 @@ void Worker() {
             for (const auto& window : windows) {
                 if (!g_running.load()) break;
                 if (!IsAutomationRoot(window.className)) continue;
-                if (hasVisibleNotifyOverflow &&
-                    window.className == L"TopLevelWindowForOverflowXamlIsland") continue;
                 const bool isMain = window.className == L"Shell_TrayWnd" ||
                                     window.className == L"Shell_SecondaryTrayWnd";
                 if ((isMain && !mainInitialized) || (!isMain && !overflowInitialized)) continue;
                 const Surface surface = isMain ? Surface::MainTaskbar : Surface::OverflowFlyout;
                 const IconColor color = isMain ? mainColor : overflowColor;
-                ScanWindow(automation, walker, window, surface, color, targets);
+                HWND overlayParent = window.hwnd;
+                if (window.className == L"TopLevelWindowForOverflowXamlIsland" && visibleNotifyOverflow)
+                    overlayParent = visibleNotifyOverflow;
+                ScanWindow(automation, walker, window, overlayParent, surface, color, targets);
             }
             if (g_owner) {
                 auto* payload = new (std::nothrow) std::vector<OverlayTarget>(std::move(targets));
