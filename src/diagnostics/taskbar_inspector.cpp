@@ -4,11 +4,13 @@
 #include <ole2.h>
 #include <UIAutomationClient.h>
 #include <atomic>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <thread>
-#include <sstream>
-#include <iomanip>
-#include <cmath>
+#include <vector>
+#include <algorithm>
 
 #include "traywhite/diagnostics/logger.h"
 
@@ -17,32 +19,18 @@ namespace {
 std::atomic_bool g_running{false};
 std::thread g_worker;
 
+struct WindowRecord {
+    HWND hwnd{};
+    std::wstring className;
+    std::wstring title;
+    RECT rect{};
+};
+
 std::wstring BstrText(BSTR value) {
     if (!value) return {};
     std::wstring result(value, SysStringLen(value));
     SysFreeString(value);
     return result;
-}
-
-std::wstring TargetHint(std::wstring value, const std::wstring& className) {
-    value += L" ";
-    value += className;
-    CharLowerBuffW(value.data(), static_cast<DWORD>(value.size()));
-    struct Hint { const wchar_t* token; const wchar_t* label; };
-    constexpr Hint hints[] = {
-        {L"clock", L"Clock/Date candidate"}, {L"date", L"Clock/Date candidate"},
-        {L"network", L"Wi-Fi candidate"}, {L"wi-fi", L"Wi-Fi candidate"},
-        {L"wifi", L"Wi-Fi candidate"}, {L"volume", L"Volume candidate"},
-        {L"audio", L"Audio candidate"}, {L"eartrumpet", L"EarTrumpet candidate"},
-        {L"input", L"IME candidate"}, {L"ime", L"IME candidate"},
-        {L"wechat", L"WeChat IME candidate"}, {L"微信", L"WeChat IME candidate"},
-        {L"隐藏图标", L"Overflow chevron candidate"}, {L"show hidden", L"Overflow chevron candidate"},
-        {L"overflow", L"Overflow candidate"}
-    };
-    for (const auto& hint : hints) {
-        if (value.find(hint.token) != std::wstring::npos) return hint.label;
-    }
-    return L"";
 }
 
 std::wstring RectText(const RECT& r) {
@@ -51,13 +39,44 @@ std::wstring RectText(const RECT& r) {
     return s.str();
 }
 
+bool IsInterestingClass(const std::wstring& cls) {
+    static constexpr const wchar_t* names[] = {
+        L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
+        L"TopLevelWindowForOverflowXamlIsland", L"XamlExplorerHostIslandWindow",
+        L"Windows.UI.Core.CoreWindow", L"TrayNotifyWnd", L"SysPager",
+        L"ToolbarWindow32", L"ClockButton", L"Windows.UI.Input.InputSite.WindowClass"
+    };
+    return std::any_of(std::begin(names), std::end(names), [&](const wchar_t* n) {
+        return _wcsicmp(cls.c_str(), n) == 0;
+    });
+}
+
+BOOL CALLBACK EnumTaskbarWindows(HWND hwnd, LPARAM parameter) {
+    auto* windows = reinterpret_cast<std::vector<WindowRecord>*>(parameter);
+    wchar_t cls[256]{};
+    GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
+    if (!IsInterestingClass(cls)) return TRUE;
+    WindowRecord record{};
+    record.hwnd = hwnd;
+    record.className = cls;
+    wchar_t title[256]{};
+    GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+    record.title = title;
+    GetWindowRect(hwnd, &record.rect);
+    windows->push_back(std::move(record));
+    return TRUE;
+}
+
+double LinearChannel(BYTE channel) {
+    double value = static_cast<double>(channel) / 255.0;
+    return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+}
+
 bool SampleLuminance(const RECT& r, double& luminance) {
-    const int width = r.right - r.left;
-    const int height = r.bottom - r.top;
-    if (width < 8 || height < 8) return false;
+    if (r.right - r.left < 8 || r.bottom - r.top < 8) return false;
     HDC screen = GetDC(nullptr);
     if (!screen) return false;
-    const POINT points[4] = {
+    const POINT points[] = {
         {r.left + 3, r.top + 3}, {r.right - 4, r.top + 3},
         {r.left + 3, r.bottom - 4}, {r.right - 4, r.bottom - 4}
     };
@@ -66,28 +85,45 @@ bool SampleLuminance(const RECT& r, double& luminance) {
     for (const auto& p : points) {
         const COLORREF pixel = GetPixel(screen, p.x, p.y);
         if (pixel == CLR_INVALID) continue;
-        const auto linear = [](double channel) {
-            channel /= 255.0;
-            return channel <= 0.04045 ? channel / 12.92
-                                      : std::pow((channel + 0.055) / 1.055, 2.4);
-        };
-        const double rValue = linear(GetRValue(pixel));
-        const double gValue = linear(GetGValue(pixel));
-        const double bValue = linear(GetBValue(pixel));
-        total += 0.2126 * rValue + 0.7152 * gValue + 0.0722 * bValue;
+        total += 0.2126 * LinearChannel(GetRValue(pixel))
+               + 0.7152 * LinearChannel(GetGValue(pixel))
+               + 0.0722 * LinearChannel(GetBValue(pixel));
         ++valid;
     }
     ReleaseDC(nullptr, screen);
-    if (valid == 0) return false;
+    if (!valid) return false;
     luminance = total / valid;
     return true;
 }
 
+std::wstring TargetHint(const std::wstring& name, const std::wstring& className) {
+    std::wstring value = name + L" " + className;
+    if (value.find(L"微信") != std::wstring::npos || value.find(L"WeChat") != std::wstring::npos)
+        return L"WeChat IME candidate";
+    if (value.find(L"EarTrumpet") != std::wstring::npos || value.find(L"eartrumpet") != std::wstring::npos)
+        return L"EarTrumpet candidate";
+    if (value.find(L"隐藏图标") != std::wstring::npos || value.find(L"Show hidden") != std::wstring::npos)
+        return L"Overflow chevron candidate";
+    if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
+        value.find(L"Clock") != std::wstring::npos || value.find(L"Date") != std::wstring::npos)
+        return L"Clock/Date candidate";
+    if (value.find(L"网络") != std::wstring::npos || value.find(L"Wi-Fi") != std::wstring::npos ||
+        value.find(L"WiFi") != std::wstring::npos || value.find(L"Network") != std::wstring::npos)
+        return L"Wi-Fi candidate";
+    if (value.find(L"音量") != std::wstring::npos || value.find(L"Volume") != std::wstring::npos)
+        return L"Native volume candidate";
+    if (value.find(L"输入") != std::wstring::npos || value.find(L"IME") != std::wstring::npos ||
+        value.find(L"Input") != std::wstring::npos || value.find(L"中") != std::wstring::npos)
+        return L"IME candidate";
+    if (value.find(L"overflow") != std::wstring::npos || value.find(L"Overflow") != std::wstring::npos)
+        return L"Overflow surface candidate";
+    return {};
+}
+
 void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned depth,
                 unsigned& count, IUIAutomationTreeWalker* walker) {
-    if (!element || depth > 5 || count >= 80) return;
+    if (!element || depth > 6 || count >= 180) return;
     ++count;
-
     BSTR name = nullptr, cls = nullptr;
     CONTROLTYPEID type = 0;
     RECT rect{};
@@ -97,26 +133,26 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     element->get_CurrentControlType(&type);
     element->get_CurrentBoundingRectangle(&rect);
     element->get_CurrentNativeWindowHandle(&nativeHandle);
-
     const std::wstring nameText = BstrText(name);
     const std::wstring classText = BstrText(cls);
-    std::wostringstream line;
+    const auto hint = TargetHint(nameText, classText);
     double luminance = 0.0;
-    const bool sampled = SampleLuminance(rect, luminance);
+    const bool sampled = hint.empty() ? false : SampleLuminance(rect, luminance);
+
+    std::wostringstream line;
     line << L"UIA surface=" << surface << L" depth=" << depth
          << L" type=" << type << L" hwnd=0x" << std::hex
          << reinterpret_cast<UINT_PTR>(nativeHandle) << std::dec
          << L" class='" << classText << L"' name='" << nameText
          << L"' rect=" << RectText(rect);
-    if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
-    const auto hint = TargetHint(nameText, classText);
     if (!hint.empty()) line << L" target_hint='" << hint << L"'";
+    if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
     Logger::Write("UIA", line.str());
 
-    if (depth == 5 || count >= 80) return;
+    if (depth >= 6 || count >= 180) return;
     IUIAutomationElement* child = nullptr;
     HRESULT hr = walker->GetFirstChildElement(element, &child);
-    while (SUCCEEDED(hr) && child && count < 80) {
+    while (SUCCEEDED(hr) && child && count < 180) {
         LogElement(child, surface, depth + 1, count, walker);
         IUIAutomationElement* next = nullptr;
         hr = walker->GetNextSiblingElement(child, &next);
@@ -126,21 +162,16 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     if (child) child->Release();
 }
 
-void ScanSurface(IUIAutomation* automation, IUIAutomationTreeWalker* walker,
-                 const wchar_t* className, const wchar_t* label) {
-    HWND hwnd = FindWindowW(className, nullptr);
-    if (!hwnd) {
-        Logger::Write("UIA", std::wstring(L"Surface not found: ") + label);
-        return;
-    }
+void ScanWindow(IUIAutomation* automation, IUIAutomationTreeWalker* walker,
+                const WindowRecord& window) {
     IUIAutomationElement* root = nullptr;
-    const HRESULT hr = automation->ElementFromHandle(hwnd, &root);
+    const HRESULT hr = automation->ElementFromHandle(window.hwnd, &root);
     if (FAILED(hr) || !root) {
-        Logger::Write("UIA", std::wstring(L"ElementFromHandle failed: ") + label);
+        Logger::Write("UIA", std::wstring(L"ElementFromHandle failed: ") + window.className);
         return;
     }
     unsigned count = 0;
-    LogElement(root, label, 0, count, walker);
+    LogElement(root, window.className.c_str(), 0, count, walker);
     root->Release();
 }
 
@@ -148,36 +179,63 @@ void Worker() {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
         Logger::Write("ERROR", L"Taskbar inspector COM initialization failed.");
+        g_running = false;
         return;
     }
-
     IUIAutomation* automation = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&automation));
     if (FAILED(hr) || !automation) {
         Logger::Write("ERROR", L"Could not create Microsoft UI Automation client.");
         if (SUCCEEDED(com)) CoUninitialize();
+        g_running = false;
+        return;
+    }
+    IUIAutomationTreeWalker* walker = nullptr;
+    hr = automation->get_RawViewWalker(&walker);
+    if (FAILED(hr) || !walker) {
+        Logger::Write("ERROR", L"Could not obtain UI Automation raw-view walker.");
+        automation->Release();
+        if (SUCCEEDED(com)) CoUninitialize();
+        g_running = false;
         return;
     }
 
-    IUIAutomationTreeWalker* walker = nullptr;
-    hr = automation->get_RawViewWalker(&walker);
-    if (SUCCEEDED(hr) && walker) {
-        Logger::Write("INFO", L"Taskbar UIA discovery started (read-only; no visual changes).");
-        while (g_running.load()) {
-            ScanSurface(automation, walker, L"Shell_TrayWnd", L"MainTaskbar");
-            ScanSurface(automation, walker, L"NotifyIconOverflowWindow", L"OverflowFlyout");
-            for (int i = 0; i < 300 && g_running.load(); ++i) Sleep(100);
+    Logger::Write("INFO", L"Taskbar discovery active. Read-only inspection; no Explorer visuals are modified.");
+    std::wstring previousSignature;
+    while (g_running.load()) {
+        std::vector<WindowRecord> windows;
+        EnumWindows(EnumTaskbarWindows, reinterpret_cast<LPARAM>(&windows));
+        std::wostringstream signature;
+        for (const auto& window : windows) {
+            signature << reinterpret_cast<UINT_PTR>(window.hwnd) << L":" << window.className << L";";
         }
-        walker->Release();
-    } else {
-        Logger::Write("ERROR", L"Could not obtain UI Automation raw-view walker.");
+        const auto currentSignature = signature.str();
+        if (currentSignature != previousSignature) {
+            Logger::Write("WINDOW", L"Taskbar-related top-level windows changed.");
+            for (const auto& window : windows) {
+                std::wostringstream line;
+                line << L"hwnd=0x" << std::hex << reinterpret_cast<UINT_PTR>(window.hwnd)
+                     << std::dec << L" class='" << window.className << L"' title='"
+                     << window.title << L"' rect=" << RectText(window.rect)
+                     << L" visible=" << (IsWindowVisible(window.hwnd) ? 1 : 0);
+                Logger::Write("WINDOW", line.str());
+            }
+            previousSignature = currentSignature;
+        }
+        for (const auto& window : windows) {
+            if (!g_running.load()) break;
+            ScanWindow(automation, walker, window);
+        }
+        for (int i = 0; i < 50 && g_running.load(); ++i) Sleep(100);
     }
+    walker->Release();
     automation->Release();
     if (SUCCEEDED(com)) CoUninitialize();
-    Logger::Write("INFO", L"Taskbar UIA discovery stopped.");
+    Logger::Write("INFO", L"Taskbar inspector stopped.");
 }
-}
+
+} // namespace
 
 void TaskbarInspector::Start() noexcept {
     bool expected = false;
