@@ -308,7 +308,7 @@ void Worker() {
         return;
     }
 
-    Logger::Write("INFO", L"Taskbar discovery active. Read-only inspection; no Explorer visuals are modified.");
+    Logger::Write("INFO", L"Taskbar discovery and click-through overlay adaptation active.");
     std::wstring previousSignature;
     IconColor mainColor = IconColor::Black;
     IconColor overflowColor = IconColor::Black;
@@ -371,6 +371,7 @@ void Worker() {
                 if (!IsAutomationRoot(window.className)) continue;
                 const bool isMain = window.className == L"Shell_TrayWnd" ||
                                     window.className == L"Shell_SecondaryTrayWnd";
+                if ((isMain && !mainInitialized) || (!isMain && !overflowInitialized)) continue;
                 const Surface surface = isMain ? Surface::MainTaskbar : Surface::OverflowFlyout;
                 const IconColor color = isMain ? mainColor : overflowColor;
                 ScanWindow(automation, walker, window, surface, color, targets);
