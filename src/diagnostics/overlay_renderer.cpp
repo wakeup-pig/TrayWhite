@@ -66,19 +66,20 @@ bool ReadBackgroundCorners(const RECT& r, COLORREF (&corners)[4]) {
     const int y0 = r.top - 2, y1 = r.bottom + 1;
     const POINT p[4] = {{x0,y0},{x1,y0},{x0,y1},{x1,y1}};
     unsigned count = 0;
-    COLORREF average = RGB(0,0,0);
+    unsigned red = 0, green = 0, blue = 0;
     for (int i = 0; i < 4; ++i) {
         bool valid = false;
         corners[i] = SamplePixel(screen, p[i].x, p[i].y, valid);
         if (valid) {
-            average = RGB(GetRValue(average) + GetRValue(corners[i]) / 4,
-                          GetGValue(average) + GetGValue(corners[i]) / 4,
-                          GetBValue(average) + GetBValue(corners[i]) / 4);
+            red += GetRValue(corners[i]);
+            green += GetGValue(corners[i]);
+            blue += GetBValue(corners[i]);
             ++count;
         }
     }
     ReleaseDC(nullptr, screen);
     if (count < 2) return false;
+    const COLORREF average = RGB(red / count, green / count, blue / count);
     for (auto& c : corners) if (c == CLR_INVALID) c = average;
     return true;
 }
@@ -307,6 +308,20 @@ void OverlayRenderer::Update(const std::vector<OverlayTarget>& targets) noexcept
             g_entries.erase(g_entries.begin() + static_cast<std::ptrdiff_t>(i));
         }
     } catch (...) {}
+}
+
+void OverlayRenderer::SetSurfaceColors(IconColor main, IconColor overflow) noexcept {
+    for (auto& entry : g_entries) {
+        const IconColor next = entry.target.surface == Surface::MainTaskbar ? main : overflow;
+        if (entry.target.color != next) {
+            entry.target.color = next;
+            Render(entry);
+        }
+    }
+}
+
+void OverlayRenderer::Refresh() noexcept {
+    for (auto& entry : g_entries) Render(entry);
 }
 
 void OverlayRenderer::Clear() noexcept {
