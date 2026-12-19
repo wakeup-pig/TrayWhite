@@ -174,6 +174,10 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
     if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
         value.find(L"Clock") != std::wstring::npos || value.find(L"Date") != std::wstring::npos)
         return L"Clock/Date candidate";
+    if (value.find(L"Quick settings") != std::wstring::npos ||
+        value.find(L"快速设置") != std::wstring::npos ||
+        value.find(L"网络和音量") != std::wstring::npos)
+        return L"Wi-Fi/volume group candidate";
     if (value.find(L"网络") != std::wstring::npos || value.find(L"Wi-Fi") != std::wstring::npos ||
         value.find(L"WiFi") != std::wstring::npos || value.find(L"Network") != std::wstring::npos ||
         value.find(L"Internet") != std::wstring::npos)
@@ -203,6 +207,7 @@ bool ResolveOverlayKind(const std::wstring& hint, OverlayKind& kind) {
     if (hint == L"Overflow chevron candidate") { kind = OverlayKind::OverflowChevron; return true; }
     if (hint == L"Clock/Date candidate") { kind = OverlayKind::ClockDate; return true; }
     if (hint == L"Wi-Fi candidate") { kind = OverlayKind::Wifi; return true; }
+    if (hint == L"Wi-Fi/volume group candidate") { kind = OverlayKind::WifiVolumeGroup; return true; }
     if (hint == L"Native volume candidate") { kind = OverlayKind::Volume; return true; }
     if (hint == L"IME candidate") { kind = OverlayKind::ChineseIme; return true; }
     return false;
