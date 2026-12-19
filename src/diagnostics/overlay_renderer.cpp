@@ -12,6 +12,8 @@ constexpr wchar_t kOverlayClass[] = L"TrayWhite.TaskbarOverlay";
 struct Entry {
     HWND hwnd{};
     OverlayTarget target{};
+    bool positioned{false};
+    bool parentWasVisible{false};
 };
 
 std::vector<Entry> g_entries;
@@ -299,8 +301,12 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
 }
 
 bool Render(Entry& entry) {
-    if (!IsWindow(entry.target.parent) || !IsWindow(entry.hwnd)) return false;
-    if (!IsWindowVisible(entry.target.parent)) return false;
+    if (!IsWindow(entry.hwnd)) return false;
+    if (!IsWindow(entry.target.parent) || !IsWindowVisible(entry.target.parent)) {
+        if (IsWindowVisible(entry.hwnd)) ShowWindow(entry.hwnd, SW_HIDE);
+        entry.parentWasVisible = false;
+        return false;
+    }
     RECT rect = entry.target.screenRect;
     if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
     const int width = rect.right - rect.left;
@@ -351,9 +357,18 @@ bool Render(Entry& entry) {
     ReleaseDC(nullptr, screen);
     if (!updated) return false;
 
-    // UpdateLayeredWindow already positions and sizes the popup. Show without
-    // activation and do not raise it over taskbar flyouts or tooltips on refresh.
-    if (!IsWindowVisible(entry.hwnd)) ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
+    // Keep the overlay unowned: creating a cross-process owner relationship with
+    // Explorer would attach input queues. Place it immediately above its surface
+    // in the Z-order, below any flyouts/tooltips already above that surface.
+    if (!entry.positioned || !entry.parentWasVisible) {
+        SetWindowPos(entry.hwnd, entry.target.parent, rect.left, rect.top, width, height,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        entry.positioned = true;
+        entry.parentWasVisible = true;
+    } else if (!IsWindowVisible(entry.hwnd)) {
+        SetWindowPos(entry.hwnd, nullptr, rect.left, rect.top, width, height,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
     return true;
 }
 
@@ -378,7 +393,7 @@ void OverlayRenderer::Update(const std::vector<OverlayTarget>& targets) noexcept
                 entry.hwnd = CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                     kOverlayClass, L"", WS_POPUP,
-                    0, 0, 1, 1, target.parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+                    0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
                 if (!entry.hwnd) continue;
                 g_entries.push_back(entry);
                 used.push_back(true);
