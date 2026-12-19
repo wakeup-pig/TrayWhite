@@ -24,7 +24,7 @@ Source: "dist\TrayWhite.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\TrayWhite"; Filename: "{app}\{#AppExeName}"
-Name: "{autostartup}\TrayWhite"; Filename: "{app}\{#AppExeName}"; Tasks: startup
+Name: "{userstartup}\TrayWhite"; Filename: "{app}\{#AppExeName}"; Tasks: startup
 
 [Tasks]
 Name: "startup"; Description: "登录 Windows 时自动启动 TrayWhite"; Flags: checkedonce
