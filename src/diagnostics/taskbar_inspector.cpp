@@ -179,7 +179,8 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         return L"Overflow chevron candidate";
     if (value.find(L"quick settings") != std::wstring::npos ||
         value.find(L"快速设置") != std::wstring::npos ||
-        value.find(L"网络和音量") != std::wstring::npos)
+        value.find(L"网络和音量") != std::wstring::npos ||
+        value.find(L"controlcenterbutton") != std::wstring::npos)
         return L"Wi-Fi/volume group candidate";
     if (value.find(L"网络") != std::wstring::npos || value.find(L"wi-fi") != std::wstring::npos ||
         value.find(L"wifi") != std::wstring::npos || value.find(L"network") != std::wstring::npos ||
