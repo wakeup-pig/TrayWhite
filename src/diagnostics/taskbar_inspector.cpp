@@ -279,6 +279,8 @@ void Worker() {
     std::wstring previousSignature;
     IconColor mainColor = IconColor::Black;
     IconColor overflowColor = IconColor::Black;
+    bool mainInitialized = false;
+    bool overflowInitialized = false;
     ULONGLONG nextUiScan = 0;
     while (g_running.load()) {
         std::vector<WindowRecord> windows;
@@ -315,9 +317,11 @@ void Worker() {
             if (!SampleSurfaceLuminance(window.rect, surface, luminance)) continue;
             const SurfaceSample sample{surface, luminance, true};
             IconColor& previous = isMain ? mainColor : overflowColor;
+            bool& initialized = isMain ? mainInitialized : overflowInitialized;
             const IconColor decided = ColorPolicy::Decide(DisplayMode::Auto, sample, previous, 0.08);
-            if (decided != previous) {
+            if (!initialized || decided != previous) {
                 previous = decided;
+                initialized = true;
                 Logger::Write("COLOR", std::wstring(isMain ? L"Main taskbar -> " : L"Overflow flyout -> ") +
                     (decided == IconColor::White ? L"WHITE" : L"BLACK") +
                     L" (luminance=" + std::to_wstring(luminance) + L")");
