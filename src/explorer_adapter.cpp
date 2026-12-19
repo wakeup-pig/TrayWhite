@@ -484,6 +484,8 @@ struct SavedImageSource {
 };
 std::vector<SavedImageSource> g_savedImageSources;
 
+void ApplyEarTrumpetImage(const Image& image, int mode);
+
 SavedImageSource* FindSavedImageSource(const Image& image) {
     const auto identity = winrt::get_abi(image);
     for (auto& saved : g_savedImageSources) {
