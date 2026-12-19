@@ -298,6 +298,9 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
     RestoreDC(dc, saved);
 }
 
+bool IsAboveAnchor(HWND window, HWND anchor);
+void PlaceAboveAnchor(HWND window, HWND anchor, const RECT& rect);
+
 bool Render(Entry& entry) {
     if (!IsWindow(entry.hwnd)) return false;
     if (!IsWindow(entry.target.parent) || !IsWindowVisible(entry.target.parent)) {
