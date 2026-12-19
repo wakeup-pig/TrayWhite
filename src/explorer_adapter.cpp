@@ -4,6 +4,7 @@
 #include <winver.h>
 #include <cstdint>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cwctype>
 #include <string>
@@ -612,7 +613,23 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
 
     try {
         RenderTargetBitmap rendered;
-        co_await rendered.RenderAsync(image);
+        const double widthDip = image.ActualWidth();
+        const double heightDip = image.ActualHeight();
+        if (widthDip <= 0.0 || heightDip <= 0.0) {
+            if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+            Log(L"EarTrumpet image recolor deferred: the source Image has no arranged size yet.");
+            co_return;
+        }
+        double rasterizationScale = 1.0;
+        try {
+            auto root = image.XamlRoot();
+            if (root) rasterizationScale = (std::max)(1.0, static_cast<double>(root.RasterizationScale()));
+        } catch (...) {}
+        const int requestedWidth = (std::min)(256, (std::max)(1,
+            static_cast<int>(std::lround(widthDip * rasterizationScale))));
+        const int requestedHeight = (std::min)(256, (std::max)(1,
+            static_cast<int>(std::lround(heightDip * rasterizationScale))));
+        co_await rendered.RenderAsync(image, requestedWidth, requestedHeight);
         const int width = static_cast<int>(rendered.PixelWidth());
         const int height = static_cast<int>(rendered.PixelHeight());
         if (width <= 0 || height <= 0 || width > 256 || height > 256) {
@@ -786,9 +803,16 @@ void ApplyEarTrumpetImage(const Image& image, int mode, bool forceRefresh) {
         overlay.Stretch(image.Stretch());
         overlay.Width(image.Width());
         overlay.Height(image.Height());
+        overlay.MinWidth(image.MinWidth());
+        overlay.MaxWidth(image.MaxWidth());
+        overlay.MinHeight(image.MinHeight());
+        overlay.MaxHeight(image.MaxHeight());
         overlay.Margin(image.Margin());
         overlay.HorizontalAlignment(image.HorizontalAlignment());
         overlay.VerticalAlignment(image.VerticalAlignment());
+        overlay.FlowDirection(image.FlowDirection());
+        overlay.UseLayoutRounding(image.UseLayoutRounding());
+        overlay.Clip(image.Clip());
         overlay.Visibility(image.Visibility());
         overlay.Opacity(state.originalOpacityValue);
         overlay.RenderTransform(image.RenderTransform());
@@ -937,6 +961,27 @@ bool IsImeStatusText(const std::wstring& value) {
     return normalized == L"中" || normalized == L"英" || normalized == L"A";
 }
 
+// Windows 11 stores the language-bar state as AXP/Segoe private-use glyphs,
+// not necessarily as the visible strings "中", "英", or "A". These values
+// are the known language/IME glyphs used by SystemTray.TextIconContent.
+bool IsImeStatusGlyph(const std::wstring& value) {
+    const auto normalized = NormalizeImeStatusText(value);
+    if (normalized.size() != 1) return false;
+    switch (normalized[0]) {
+    case L'\uE4D7': case L'\uE4D8': case L'\uE5BF':
+    case L'\uE97E': case L'\uE97F': case L'\uE980':
+    case L'\uE982': case L'\uE983':
+    case L'\uE986': case L'\uE987': case L'\uE988':
+    case L'\uEB90':
+    case L'\uEE41': case L'\uEE42': case L'\uEE43':
+    case L'\uEE44': case L'\uEE45': case L'\uEE75':
+    case L'\uEE76':
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
     std::wstring lowerNeedle(needle ? needle : L"");
     for (auto& ch : value) ch = static_cast<wchar_t>(towlower(ch));
@@ -947,13 +992,21 @@ bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
 bool HasNamedAncestor(const FrameworkElement& element, const wchar_t* targetName) {
     try {
         DependencyObject parent = VisualTreeHelper::GetParent(element);
-        for (int depth = 0; parent && depth < 16; ++depth) {
+        for (int depth = 0; parent && depth < 20; ++depth) {
             auto framework = parent.try_as<FrameworkElement>();
-            if (framework) {
-                if (framework.Name() == targetName) return true;
-                if (winrt::get_class_name(framework) == L"SystemTray.IconView")
-                    return false;
-            }
+            if (framework && framework.Name() == targetName) return true;
+            parent = VisualTreeHelper::GetParent(parent);
+        }
+    } catch (...) {}
+    return false;
+}
+
+bool HasClassAncestor(const FrameworkElement& element, const wchar_t* targetClass) {
+    try {
+        DependencyObject parent = VisualTreeHelper::GetParent(element);
+        for (int depth = 0; parent && depth < 20; ++depth) {
+            auto framework = parent.try_as<FrameworkElement>();
+            if (framework && winrt::get_class_name(framework) == targetClass) return true;
             parent = VisualTreeHelper::GetParent(parent);
         }
     } catch (...) {}
@@ -1274,11 +1327,12 @@ void ApplyNativeTrayElementsRecursive(
 
             if (!nextWeChat && nextEarTrumpet) {
                 auto image = framework.try_as<Image>();
-                if (image) {
+                if (image && HasClassAncestor(framework, L"SystemTray.ImageIconContent")) {
                     ApplyEarTrumpetImage(
                         image, mode,
                         InterlockedCompareExchange(&g_forceEarTrumpetRefresh, 0, 0) != 0);
                     ++changed;
+                    Log(L"EarTrumpet: matched Image under SystemTray.ImageIconContent.");
                 }
             }
 
@@ -1312,7 +1366,7 @@ void ApplyNativeTrayElementsRecursive(
                 // on ActualWidth/Height: taskbar text can report 0 during layout
                 // or a width above 64 on scaled/multi-monitor configurations.
                 const bool nativeLanguageIndicator =
-                    IsImeStatusText(value) || nextLanguageText;
+                    IsImeStatusText(value) || IsImeStatusGlyph(value) || nextLanguageText;
                 const bool nativeChevronText =
                     nextChevron && frameworkName == L"InnerTextBlock";
                 const bool earTrumpetText = nextEarTrumpet;
@@ -1330,7 +1384,12 @@ void ApplyNativeTrayElementsRecursive(
                     } else if (nativeLanguageIndicator) {
                         std::wstringstream imeLine;
                         imeLine << L"Native IME glyph '" << value
-                                << L"' foreground updated/restored; class="
+                                << L"' (PUA=";
+                        if (value.size() == 1)
+                            imeLine << std::hex << static_cast<unsigned int>(value[0]) << std::dec;
+                        else
+                            imeLine << L"n/a";
+                        imeLine << L") foreground updated/restored; class="
                                 << winrt::get_class_name(framework).c_str()
                                 << L" name=" << frameworkName
                                 << L" size=" << glyphWidth << L"x" << glyphHeight
@@ -1501,7 +1560,9 @@ void ApplyImeStatusRecursive(
                 if (text) {
                     const std::wstring visibleText(text.Text().c_str());
                     if (nextLanguageText || IsImeStatusText(visibleText) ||
-                        IsImeStatusText(accessibleName)) {
+                        IsImeStatusGlyph(visibleText) ||
+                        IsImeStatusText(accessibleName) ||
+                        IsImeStatusGlyph(accessibleName)) {
                         ApplySavedTextForeground(text, mode);
                         if (mode != 0) EnsureImeForegroundObserver(text);
                         ++matched;
@@ -1816,6 +1877,8 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                 GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
                 const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
                 if (cleanupMessage && call->message == cleanupMessage) {
+                    Log(L"Exit restore pass: reapplying original taskbar properties before adapter teardown.");
+                    ProbeTaskbar(call->hwnd, secondary, 0);
                     CleanupAdapterCallbacks(call->hwnd);
                 } else {
                     ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
