@@ -189,14 +189,12 @@ void DrawChevron(HDC dc, int width, int height, COLORREF color) {
 void DrawWeChat(HDC dc, int width, int height, COLORREF outer) {
     const int diameter = std::min(width, height) * 4 / 5;
     const int left = (width - diameter) / 2, top = (height - diameter) / 2;
-    HBRUSH outerBrush = CreateSolidBrush(outer);
-    HPEN outerPen = CreatePen(PS_SOLID, 1, outer);
-    HGDIOBJ oldBrush = SelectObject(dc, outerBrush);
+    HPEN outerPen = CreatePen(PS_SOLID, std::max(2, diameter / 12), outer);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     HGDIOBJ oldPen = SelectObject(dc, outerPen);
     Ellipse(dc, left, top, left + diameter, top + diameter);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
-    DeleteObject(outerBrush);
     DeleteObject(outerPen);
     const COLORREF inner = outer == RGB(255,255,255) ? RGB(0,0,0) : RGB(255,255,255);
     RECT text{left + diameter/5, top + diameter/5, left + diameter*4/5, top + diameter*4/5};
