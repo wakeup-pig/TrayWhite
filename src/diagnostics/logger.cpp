@@ -31,14 +31,23 @@ void Logger::Write(std::string_view level, std::wstring_view message) noexcept {
             fileError.clear();
             std::filesystem::rename(path, previousPath, fileError);
         }
-        std::wofstream out(path, std::ios::app);
-        if (!out) return;
         SYSTEMTIME now{};
         GetLocalTime(&now);
-        out << L"[" << now.wYear << L"-" << now.wMonth << L"-" << now.wDay
-            << L" " << now.wHour << L":" << now.wMinute << L":" << now.wSecond
-            << L"] [" << std::wstring(level.begin(), level.end()) << L"] "
-            << message << L"\n";
+        std::wstring line = L"[" + std::to_wstring(now.wYear) + L"-" +
+            std::to_wstring(now.wMonth) + L"-" + std::to_wstring(now.wDay) + L" " +
+            std::to_wstring(now.wHour) + L":" + std::to_wstring(now.wMinute) + L":" +
+            std::to_wstring(now.wSecond) + L"] [" +
+            std::wstring(level.begin(), level.end()) + L"] " + std::wstring(message);
+        const int byteCount = WideCharToMultiByte(CP_UTF8, 0, line.data(),
+            static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
+        if (byteCount <= 0) return;
+        std::string utf8(static_cast<size_t>(byteCount), '\\0');
+        if (WideCharToMultiByte(CP_UTF8, 0, line.data(), static_cast<int>(line.size()),
+            utf8.data(), byteCount, nullptr, nullptr) != byteCount) return;
+        std::ofstream out(path, std::ios::binary | std::ios::app);
+        if (!out) return;
+        out.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+        out.write("\\r\\n", 2);
     } catch (...) {}
 }
 }
