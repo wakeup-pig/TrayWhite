@@ -206,6 +206,19 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
     switch (target.kind) {
     case OverlayKind::ClockDate: DrawClock(dc, width, height, fg); break;
     case OverlayKind::Wifi: DrawWifi(dc, width, height, fg); break;
+    case OverlayKind::WifiVolumeGroup: {
+        const int half = width / 2;
+        int saved = SaveDC(dc);
+        IntersectClipRect(dc, 0, 0, half, height);
+        DrawWifi(dc, half, height, fg);
+        RestoreDC(dc, saved);
+        saved = SaveDC(dc);
+        SetViewportOrgEx(dc, half, 0, nullptr);
+        IntersectClipRect(dc, 0, 0, width - half, height);
+        DrawVolume(dc, width - half, height, fg);
+        RestoreDC(dc, saved);
+        break;
+    }
     case OverlayKind::Volume:
     case OverlayKind::EarTrumpet: DrawVolume(dc, width, height, fg); break;
     case OverlayKind::ChineseIme:
