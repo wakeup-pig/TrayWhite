@@ -21,6 +21,7 @@
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <wrl.h>
 #include <winrt/base.h>
@@ -44,6 +45,9 @@ using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 using winrt::Windows::UI::Xaml::Media::ImageSource;
 using winrt::Windows::UI::Xaml::Controls::Image;
+using winrt::Windows::UI::Xaml::Controls::Grid;
+using winrt::Windows::UI::Xaml::Shapes::Rectangle;
+using winrt::Windows::UI::Xaml::Media::ImageBrush;
 using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
 using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
 using Microsoft::WRL::ComPtr;
@@ -559,14 +563,13 @@ std::mutex g_savedIconForegroundsMutex;
 struct SavedImageSource {
     winrt::weak_ref<Image> element;
     ImageSource original{ nullptr };
-    ImageSource recoloredSource{ nullptr };
+    ImageBrush maskBrush{ nullptr };
+    Rectangle overlay{ nullptr };
+    winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
+    bool opacityCaptured = false;
     int mode = 0;
-    bool pending = false;
     std::int64_t sourceChangedToken = 0;
     std::uint64_t sourceGeneration = 0;
-    winrt::event_token imageOpenedToken{};
-    bool imageOpenedRegistered = false;
-    bool waitingForImageOpened = false;
 };
 std::vector<SavedImageSource> g_savedImageSources;
 
@@ -681,48 +684,53 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
     }
 }
 
+void RemoveImageTintOverlay(SavedImageSource& saved) {
+    if (auto image = saved.element.get()) {
+        if (saved.opacityCaptured) {
+            try {
+                const auto property = UIElement::OpacityProperty();
+                if (saved.originalOpacity == DependencyProperty::UnsetValue())
+                    image.ClearValue(property);
+                else if (saved.originalOpacity)
+                    image.SetValue(property, saved.originalOpacity);
+            } catch (...) {}
+        }
+    }
+    if (saved.overlay) {
+        try {
+            if (auto parent = saved.overlay.Parent().try_as<Grid>()) {
+                uint32_t index = 0;
+                if (parent.Children().IndexOf(saved.overlay, index))
+                    parent.Children().RemoveAt(index);
+            }
+        } catch (...) {}
+    }
+    saved.overlay = nullptr;
+    saved.maskBrush = nullptr;
+    saved.opacityCaptured = false;
+    saved.originalOpacity = nullptr;
+    saved.mode = 0;
+}
+
 void ApplyEarTrumpetImage(const Image& image, int mode) {
-    if (InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0) && mode != 0) return;
     auto saved = FindSavedImageSource(image);
+    if (mode == 0) {
+        if (saved) RemoveImageTintOverlay(*saved);
+        return;
+    }
+    if (InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0)) return;
+
     if (!saved) {
-        g_savedImageSources.push_back(
-            { winrt::make_weak(image), image.Source(), 0, false, 0, 1 });
+        SavedImageSource state{};
+        state.element = winrt::make_weak(image);
+        state.original = image.Source();
+        g_savedImageSources.push_back(std::move(state));
         saved = &g_savedImageSources.back();
     }
 
-    // EarTrumpet may replace Image.Source after a wheel-volume interaction.
-    // Observe both the dependency property and ImageOpened: the source-change
-    // callback can run before the replacement HICON has finished loading, in
-    // which case RenderTargetBitmap.RenderAsync can capture the stale/black frame.
-    if (!saved->imageOpenedRegistered) {
-        const auto weak = winrt::make_weak(image);
-        saved->imageOpenedToken = image.ImageOpened(
-            [weak](const winrt::Windows::Foundation::IInspectable&,
-                   const winrt::Windows::UI::Xaml::RoutedEventArgs&) {
-                if (auto openedImage = weak.get()) {
-                    auto state = FindSavedImageSource(openedImage);
-                    if (!state) return;
-                    const auto current = openedImage.Source();
-                    const auto currentIdentity = current ? winrt::get_abi(current) : nullptr;
-                    const auto originalIdentity = state->original
-                        ? winrt::get_abi(state->original) : nullptr;
-                    const auto recoloredIdentity = state->recoloredSource
-                        ? winrt::get_abi(state->recoloredSource) : nullptr;
-                    // ImageOpened is the reliable point at which the replacement
-                    // HICON-backed source is ready to render. Ignore our own bitmap.
-                    if (currentIdentity && currentIdentity != recoloredIdentity &&
-                        currentIdentity == originalIdentity && state->waitingForImageOpened) {
-                        state->waitingForImageOpened = false;
-                        state->pending = false;
-                        ++state->sourceGeneration;
-                        Log(L"EarTrumpet replacement HICON finished loading; applying current tray color.");
-                        ApplyEarTrumpetImage(openedImage, g_nativeTrayMode);
-                    }
-                }
-            });
-        saved->imageOpenedRegistered = true;
-    }
-
+    // Never assign Image.Source: taskbar icons are data-bound to Explorer's
+    // notification model. Replacing Source breaks that binding and loses later
+    // app updates (for example EarTrumpet's NIM_MODIFY after wheel-volume input).
     if (saved->sourceChangedToken == 0) {
         const auto weak = winrt::make_weak(image);
         saved->sourceChangedToken = image.RegisterPropertyChangedCallback(
@@ -731,75 +739,84 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
                 if (auto changedImage = weak.get()) {
                     auto state = FindSavedImageSource(changedImage);
                     if (!state) return;
-                    const auto currentSource = changedImage.Source();
-                    const auto currentIdentity = currentSource
-                        ? winrt::get_abi(currentSource) : nullptr;
-                    const auto recoloredIdentity = state->recoloredSource
-                        ? winrt::get_abi(state->recoloredSource) : nullptr;
-                    if (currentIdentity && currentIdentity != recoloredIdentity) {
-                        state->original = currentSource;
-                        state->recoloredSource = nullptr;
-                        state->mode = 0;
-                        state->pending = false;
-                        state->waitingForImageOpened = true;
-                        ++state->sourceGeneration;
-                        Log(L"EarTrumpet source changed; waiting for ImageOpened before recoloring.");
-                    }
+                    state->original = changedImage.Source();
+                    if (state->maskBrush)
+                        state->maskBrush.ImageSource(state->original);
+                    ++state->sourceGeneration;
+                    Log(L"Tray image source changed; original binding preserved and tint mask refreshed.");
                 }
             });
     }
 
-    // EarTrumpet can refresh its HICON as volume/mute state changes. If
-    // Explorer has replaced Image.Source since our last pass, adopt that new
-    // source as the original before applying the current monochrome tint.
-    const auto currentSource = image.Source();
-    const auto currentIdentity = currentSource ? winrt::get_abi(currentSource) : nullptr;
-    const auto originalIdentity = saved->original ? winrt::get_abi(saved->original) : nullptr;
-    const auto recoloredIdentity = saved->recoloredSource
-        ? winrt::get_abi(saved->recoloredSource) : nullptr;
-    if (currentIdentity && currentIdentity != originalIdentity &&
-        currentIdentity != recoloredIdentity) {
-        saved->original = currentSource;
-        saved->recoloredSource = nullptr;
-        saved->mode = 0;
-        saved->pending = false;
-        saved->waitingForImageOpened = true;
-        ++saved->sourceGeneration;
-        Log(L"EarTrumpet new source detected during traversal; waiting for ImageOpened.");
-    }
-
-    if (mode == 0) {
-        if (currentIdentity != originalIdentity) image.Source(saved->original);
-        saved->recoloredSource = nullptr;
-        saved->mode = 0;
-        saved->pending = false;
-        saved->waitingForImageOpened = false;
+    const auto source = image.Source();
+    if (!source) {
+        Log(L"Tray image tint skipped: original bound Image.Source is null.");
         return;
     }
+    saved->original = source;
 
-    if (saved->waitingForImageOpened) {
-        saved->mode = mode;
-        return;
+    const auto tint = mode == 1
+        ? winrt::Windows::UI::Color{255,255,255,255}
+        : winrt::Windows::UI::Color{255,0,0,0};
+
+    if (!saved->overlay || !saved->maskBrush) {
+        auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
+        if (!parent) {
+            Log(L"Tray image tint skipped: source image is not hosted by a Grid; binding left untouched.");
+            return;
+        }
+
+        uint32_t index = 0;
+        if (!parent.Children().IndexOf(image, index)) {
+            Log(L"Tray image tint skipped: source image was not found in its parent Grid.");
+            return;
+        }
+
+        ImageBrush mask;
+        mask.ImageSource(source);
+        mask.Stretch(image.Stretch());
+
+        Rectangle overlay;
+        overlay.Name(L"TrayWhiteImageTintOverlay");
+        overlay.Fill(SolidColorBrush(tint));
+        overlay.OpacityMask(mask);
+        overlay.IsHitTestVisible(false);
+        overlay.Width(image.Width());
+        overlay.Height(image.Height());
+        overlay.Margin(image.Margin());
+        overlay.HorizontalAlignment(image.HorizontalAlignment());
+        overlay.VerticalAlignment(image.VerticalAlignment());
+        overlay.Visibility(image.Visibility());
+        overlay.RenderTransform(image.RenderTransform());
+        overlay.RenderTransformOrigin(image.RenderTransformOrigin());
+        Grid::SetRow(overlay, Grid::GetRow(image));
+        Grid::SetColumn(overlay, Grid::GetColumn(image));
+        Grid::SetRowSpan(overlay, Grid::GetRowSpan(image));
+        Grid::SetColumnSpan(overlay, Grid::GetColumnSpan(image));
+        Grid::SetZIndex(overlay, Grid::GetZIndex(image) + 1);
+
+        parent.Children().InsertAt(index + 1, overlay);
+        saved->originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
+        saved->opacityCaptured = true;
+        image.Opacity(0.0);
+        saved->maskBrush = mask;
+        saved->overlay = overlay;
+        Log(L"Tray image tint overlay attached without replacing Explorer-bound Image.Source.");
+    } else {
+        saved->maskBrush.ImageSource(source);
+        saved->maskBrush.Stretch(image.Stretch());
+        saved->overlay.Fill(SolidColorBrush(tint));
+        saved->overlay.Width(image.Width());
+        saved->overlay.Height(image.Height());
+        saved->overlay.Margin(image.Margin());
+        saved->overlay.HorizontalAlignment(image.HorizontalAlignment());
+        saved->overlay.VerticalAlignment(image.VerticalAlignment());
+        saved->overlay.Visibility(image.Visibility());
+        image.Opacity(0.0);
     }
-
-    // Do not overwrite the last successfully rendered mode before comparing it.
-    // The old ordering assigned saved->mode = mode first, making every existing
-    // recolored image look up-to-date and preventing black/white transitions.
-    if (saved->pending) {
-        saved->mode = mode; // async completion will retry with this latest mode
-        return;
-    }
-    if (recoloredIdentity && currentIdentity == recoloredIdentity &&
-        saved->mode == mode) return;
-
     saved->mode = mode;
-    saved->pending = true;
-    const std::uint64_t generation = saved->sourceGeneration;
-    // Render the currently displayed image without swapping the visible source.
-    // A previously recolored bitmap retains the exact original alpha mask, so
-    // repeated white/black transitions remain lossless and do not flash.
-    RecolorEarTrumpetImageAsync(winrt::make_weak(image), mode, generation);
 }
+
 
 
 bool IsVolumeGlyph(const std::wstring& value) {
@@ -1135,7 +1152,7 @@ void ApplyNativeTrayElementsRecursive(
                  (nextChevron && frameworkName == L"Base"))) {
                 if (auto languageControl = framework.try_as<Control>()) {
                     ApplySavedControlForeground(languageControl, mode);
-                    EnsureControlForegroundObserver(languageControl);
+                    if (mode != 0) EnsureControlForegroundObserver(languageControl);
                     ++changed;
                     Log(nextChevron
                         ? L"Windows chevron AdaptiveTextBlock Base foreground updated/restored."
@@ -1161,9 +1178,9 @@ void ApplyNativeTrayElementsRecursive(
                 (ContainsInsensitive(accessibleName, L"eartrumpet") ||
                  ContainsInsensitive(frameworkName, L"eartrumpet"))) {
                 nextEarTrumpet = true;
-                RegisterEarTrumpetLayoutObserver(framework);
+                if (mode != 0) RegisterEarTrumpetLayoutObserver(framework);
             }
-            if (!nextWeChat && nextEarTrumpet)
+            if (!nextWeChat && nextEarTrumpet && mode != 0)
                 RegisterEarTrumpetWheelObserver(framework);
 
             // EarTrumpet registers a notification-area image icon. Its visible
@@ -1195,7 +1212,7 @@ void ApplyNativeTrayElementsRecursive(
             if (iconElement && !nextWeChat &&
                 (nextLanguageText || nextLanguageImage || nextChevron || nextEarTrumpet)) {
                 ApplySavedIconForeground(iconElement, mode);
-                EnsureIconForegroundObserver(iconElement);
+                if (mode != 0) EnsureIconForegroundObserver(iconElement);
                 ++changed;
                 if (nextChevron) Log(L"Windows tray overflow chevron IconElement foreground updated/restored.");
                 else if (nextLanguageText) Log(L"Windows language IconElement foreground updated/restored.");
@@ -1225,7 +1242,7 @@ void ApplyNativeTrayElementsRecursive(
                 if (nativeVolumeOrNetwork || nativeLanguageIndicator ||
                     nativeChevronText || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
-                    EnsureImeForegroundObserver(text);
+                    if (mode != 0) EnsureImeForegroundObserver(text);
                     ++changed;
                     if (nativeVolumeOrNetwork) {
                         Log(IsVolumeGlyph(value)
@@ -1636,15 +1653,9 @@ void CleanupAdapterCallbacks(HWND taskbarWindow) {
             try {
                 if (saved.sourceChangedToken)
                     image.UnregisterPropertyChangedCallback(Image::SourceProperty(), saved.sourceChangedToken);
-                if (saved.imageOpenedRegistered)
-                    image.ImageOpened(saved.imageOpenedToken);
-                const auto current = image.Source();
-                const auto currentId = current ? winrt::get_abi(current) : nullptr;
-                const auto originalId = saved.original ? winrt::get_abi(saved.original) : nullptr;
-                if (currentId != originalId && saved.original)
-                    image.Source(saved.original);
             } catch (...) {}
         }
+        RemoveImageTintOverlay(saved);
     }
     g_savedImageSources.clear();
 
