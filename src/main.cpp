@@ -47,6 +47,75 @@ std::wstring DataDir() {
     std::filesystem::create_directories(s, ec);
     return s;
 }
+
+std::wstring g_adapterRuntimePath;
+
+bool PrepareAdapterRuntimeCopy() {
+    wchar_t executablePath[MAX_PATH]{};
+    const DWORD pathLength = GetModuleFileNameW(
+        nullptr, executablePath, ARRAYSIZE(executablePath));
+    if (!pathLength || pathLength >= ARRAYSIZE(executablePath)) {
+        Log(L"Adapter staging failed: executable path could not be resolved.");
+        return false;
+    }
+
+    std::wstring sourcePath(executablePath);
+    const size_t separator = sourcePath.find_last_of(L"\\/");
+    if (separator == std::wstring::npos) {
+        Log(L"Adapter staging failed: executable directory could not be resolved.");
+        return false;
+    }
+    sourcePath.resize(separator + 1);
+    sourcePath += L"TrayWhiteExplorerAdapter.dll";
+    if (GetFileAttributesW(sourcePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        Log(L"Adapter staging failed: package DLL is missing.");
+        return false;
+    }
+
+    const std::wstring runtimeFolder = DataDir() + L"\\Runtime";
+    if (!CreateDirectoryW(runtimeFolder.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+        Log(L"Adapter staging failed: runtime folder could not be created.");
+        return false;
+    }
+
+    // Remove stale runtime copies when Explorer has released them. Copies
+    // still mapped by Explorer remain untouched and are harmless.
+    WIN32_FIND_DATAW findData{};
+    const std::wstring pattern = runtimeFolder + L"\\TrayWhiteExplorerAdapter-*.dll";
+    HANDLE search = FindFirstFileW(pattern.c_str(), &findData);
+    if (search != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring stalePath = runtimeFolder + L"\\" + findData.cFileName;
+            DeleteFileW(stalePath.c_str());
+        } while (FindNextFileW(search, &findData));
+        FindClose(search);
+    }
+
+    g_adapterRuntimePath = runtimeFolder + L"\\TrayWhiteExplorerAdapter-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64()) + L".dll";
+    if (!CopyFileW(sourcePath.c_str(), g_adapterRuntimePath.c_str(), FALSE)) {
+        const DWORD error = GetLastError();
+        std::wstringstream line;
+        line << L"Adapter staging failed: CopyFile error=" << error << L".";
+        Log(line.str());
+        g_adapterRuntimePath.clear();
+        return false;
+    }
+
+    Log(L"Explorer adapter staged in per-user runtime cache; package folder DLL will not be loaded or locked.");
+    return true;
+}
+
+void ScheduleRuntimeAdapterCleanup() {
+    if (g_adapterRuntimePath.empty()) return;
+    if (!DeleteFileW(g_adapterRuntimePath.c_str())) {
+        // Explorer may keep the staged image mapped until its process exits.
+        // Defer only this private cache copy; the downloaded package remains free.
+        MoveFileExW(g_adapterRuntimePath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
 void Log(const std::wstring& msg) {
     const std::wstring path = DataDir() + L"\\traywhite.log";
     std::error_code ec;
@@ -692,21 +761,11 @@ bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
         Log(L"XAML probe skipped: taskbar window is not hosted by explorer.exe.");
         return false;
     }
-    wchar_t executablePath[MAX_PATH]{};
-    const DWORD pathLength = GetModuleFileNameW(nullptr, executablePath, ARRAYSIZE(executablePath));
-    if (!pathLength || pathLength >= ARRAYSIZE(executablePath)) {
-        Log(L"XAML probe skipped: executable path could not be resolved.");
+    if (g_adapterRuntimePath.empty()) {
+        Log(L"XAML probe skipped: staged runtime adapter path is unavailable.");
         return false;
     }
-    std::wstring adapterPath(executablePath);
-    const size_t separator = adapterPath.find_last_of(L"\\/");
-    if (separator == std::wstring::npos) {
-        Log(L"XAML probe skipped: executable directory could not be resolved.");
-        return false;
-    }
-    adapterPath.resize(separator + 1);
-    adapterPath += L"TrayWhiteExplorerAdapter.dll";
-    HMODULE adapter = LoadLibraryW(adapterPath.c_str());
+    HMODULE adapter = LoadLibraryW(g_adapterRuntimePath.c_str());
     if (!adapter) {
         const DWORD error = GetLastError();
         std::wstringstream line;
@@ -1000,6 +1059,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         ProbeAllTaskbarXaml(0);
         ReleaseExplorerHooks();
+        ScheduleRuntimeAdapterCleanup();
         KillTimer(hwnd, kTimer);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         if (g_adaptiveTrayIcon) {
@@ -1021,6 +1081,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(singleInstance);
         return 0;
+    }
+    if (!PrepareAdapterRuntimeCopy()) {
+        MessageBoxW(nullptr,
+            L"无法准备任务栏适配组件。请确认 TrayWhite.exe 与 TrayWhiteExplorerAdapter.dll 位于同一文件夹。",
+            L"TrayWhite 启动失败", MB_OK | MB_ICONERROR);
+        CloseHandle(singleInstance);
+        return 1;
     }
 
     WNDCLASSW wc{};
