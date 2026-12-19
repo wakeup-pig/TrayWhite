@@ -300,10 +300,9 @@ bool Render(Entry& entry) {
     ReleaseDC(nullptr, screen);
     if (!updated) return false;
 
-    // A popup owned by the Explorer surface stays above that surface without
-    // becoming a child window across Explorer's process/thread boundary.
-    SetWindowPos(entry.hwnd, HWND_TOP, rect.left, rect.top, width, height,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // UpdateLayeredWindow already positions and sizes the popup. Show without
+    // activation and do not raise it over taskbar flyouts or tooltips on refresh.
+    if (!IsWindowVisible(entry.hwnd)) ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
     return true;
 }
 
