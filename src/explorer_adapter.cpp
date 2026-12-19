@@ -479,6 +479,7 @@ std::mutex g_savedControlForegroundsMutex;
 struct SavedImageSource {
     winrt::weak_ref<Image> element;
     ImageSource original{ nullptr };
+    ImageSource recoloredSource{ nullptr };
     int mode = 0;
     bool pending = false;
 };
@@ -572,6 +573,7 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
             co_return;
         }
 
+        saved->recoloredSource = recolored;
         image.Source(recolored);
         saved->pending = false;
         Log(requestedMode == 1
@@ -597,12 +599,30 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved = &g_savedImageSources.back();
     }
 
+    // EarTrumpet can refresh its HICON as volume/mute state changes. If
+    // Explorer has replaced Image.Source since our last pass, adopt that new
+    // source as the original before applying the current monochrome tint.
+    const auto currentSource = image.Source();
+    const auto currentIdentity = currentSource ? winrt::get_abi(currentSource) : nullptr;
+    const auto originalIdentity = saved->original ? winrt::get_abi(saved->original) : nullptr;
+    const auto recoloredIdentity = saved->recoloredSource
+        ? winrt::get_abi(saved->recoloredSource) : nullptr;
+    if (currentIdentity && currentIdentity != originalIdentity &&
+        currentIdentity != recoloredIdentity) {
+        saved->original = currentSource;
+        saved->recoloredSource = nullptr;
+        saved->mode = 0;
+    }
+
     saved->mode = mode;
     if (mode == 0) {
         image.Source(saved->original);
+        saved->recoloredSource = nullptr;
         saved->pending = false;
         return;
     }
+    if (!saved->pending && saved->mode == mode &&
+        recoloredIdentity && currentIdentity == recoloredIdentity) return;
     if (saved->pending) return;
 
     saved->pending = true;
@@ -784,11 +804,6 @@ void ApplyNativeTrayElementsRecursive(
             // Rebuild only the identified EarTrumpet Image as a monochrome
             // WriteableBitmap while preserving the original alpha mask.
             if (!nextWeChat && nextEarTrumpet) {
-                auto control = framework.try_as<Control>();
-                if (control) {
-                    ApplySavedControlForeground(control, mode);
-                    ++changed;
-                }
                 auto image = framework.try_as<Image>();
                 if (image) {
                     ApplyEarTrumpetImage(image, mode);
