@@ -772,6 +772,7 @@ int EffectiveColorMode() {
 
 void ApplyCurrentModeToTaskbars() {
     const Mode effective = g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
+    UpdateAdaptiveTrayIcon(effective);
     ProbeAllTaskbarXaml(effective == Mode::White ? 1 : 2);
     g_lastAppliedMode = effective;
     g_lastApplyTick = GetTickCount64();
@@ -793,6 +794,89 @@ void ReleaseExplorerHooks() {
         if (state.module) FreeLibrary(state.module);
     }
     g_explorerHooks.clear();
+}
+
+HICON g_adaptiveTrayIcon = nullptr;
+Mode g_trayIconMode = Mode::Auto;
+
+HICON CreateAdaptiveTrayIcon(Mode mode) {
+    constexpr int kSize = 32;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return nullptr;
+    HDC memory = CreateCompatibleDC(screen);
+    if (!memory) { ReleaseDC(nullptr, screen); return nullptr; }
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = kSize;
+    info.bmiHeader.biHeight = -kSize;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* pixels = nullptr;
+    HBITMAP colorBitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (!colorBitmap || !pixels) {
+        if (colorBitmap) DeleteObject(colorBitmap);
+        DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        return nullptr;
+    }
+    std::memset(pixels, 0, kSize * kSize * 4);
+    HGDIOBJ oldBitmap = SelectObject(memory, colorBitmap);
+    SetBkMode(memory, TRANSPARENT);
+    SetTextColor(memory, RGB(255, 255, 255));
+    HFONT font = CreateFontW(-23, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HGDIOBJ oldFont = font ? SelectObject(memory, font) : nullptr;
+    RECT bounds{ 0, 0, kSize, kSize };
+    DrawTextW(memory, L"TW", -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (oldFont) SelectObject(memory, oldFont);
+    if (font) DeleteObject(font);
+
+    const bool white = mode != Mode::Black;
+    auto* bgra = static_cast<unsigned char*>(pixels);
+    for (int i = 0; i < kSize * kSize; ++i) {
+        const unsigned char coverage = (std::max)({ bgra[i * 4], bgra[i * 4 + 1], bgra[i * 4 + 2] });
+        bgra[i * 4 + 0] = white ? 255 : 0;
+        bgra[i * 4 + 1] = white ? 255 : 0;
+        bgra[i * 4 + 2] = white ? 255 : 0;
+        bgra[i * 4 + 3] = coverage;
+    }
+
+    HBITMAP maskBitmap = CreateBitmap(kSize, kSize, 1, 1, nullptr);
+    ICONINFO iconInfo{};
+    iconInfo.fIcon = TRUE;
+    iconInfo.hbmMask = maskBitmap;
+    iconInfo.hbmColor = colorBitmap;
+    HICON icon = (maskBitmap && colorBitmap) ? CreateIconIndirect(&iconInfo) : nullptr;
+
+    if (maskBitmap) DeleteObject(maskBitmap);
+    SelectObject(memory, oldBitmap);
+    DeleteObject(colorBitmap);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    return icon;
+}
+
+void UpdateAdaptiveTrayIcon(Mode mode) {
+    if (mode == g_trayIconMode && g_adaptiveTrayIcon) return;
+    HICON next = CreateAdaptiveTrayIcon(mode);
+    if (!next) {
+        Log(L"Adaptive TrayWhite icon creation failed; retaining the previous icon.");
+        return;
+    }
+    HICON previous = g_adaptiveTrayIcon;
+    g_adaptiveTrayIcon = next;
+    g_trayIconMode = mode;
+    if (g_hwnd) {
+        g_nid.hIcon = next;
+        g_nid.uFlags = NIF_ICON;
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(next));
+        SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(next));
+    }
+    if (previous) DestroyIcon(previous);
 }
 
 void AddTrayIcon() {
@@ -819,14 +903,14 @@ void Paint(HWND hwnd) {
 }
 void ShowMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | (g_mode == Mode::Auto ? MF_CHECKED : 0), 1, L"Auto");
-    AppendMenuW(menu, MF_STRING | (g_mode == Mode::White ? MF_CHECKED : 0), 2, L"White");
-    AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"Black");
+    AppendMenuW(menu, MF_STRING | (g_mode == Mode::Auto ? MF_CHECKED : 0), 1, L"自动跟随背景");
+    AppendMenuW(menu, MF_STRING | (g_mode == Mode::White ? MF_CHECKED : 0), 2, L"白色");
+    AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"黑色");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 6, L"Inspect taskbar UI (diagnostic)");
-    AppendMenuW(menu, MF_STRING, 7, L"Apply current mode to native clock text");
-    AppendMenuW(menu, MF_STRING, 4, L"Open log folder");
-    AppendMenuW(menu, MF_STRING, 5, L"Exit");
+    AppendMenuW(menu, MF_STRING, 6, L"检查任务栏控件（诊断）");
+    AppendMenuW(menu, MF_STRING, 7, L"重新应用当前颜色");
+    AppendMenuW(menu, MF_STRING, 4, L"打开日志文件夹");
+    AppendMenuW(menu, MF_STRING, 5, L"退出");
     POINT p{};
     GetCursorPos(&p);
     SetForegroundWindow(hwnd);
@@ -866,8 +950,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uID = 1;
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAY;
-        g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        lstrcpynW(g_nid.szTip, L"TrayWhite - experimental clock text coloring", ARRAYSIZE(g_nid.szTip));
+        if (!g_adaptiveTrayIcon) {
+            g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(g_autoContrastMode);
+            g_trayIconMode = g_autoContrastMode;
+        }
+        g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
+        lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
         SetTimer(hwnd, kTimer, 50, nullptr);
         SetStartup(true);
@@ -913,6 +1001,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ReleaseExplorerHooks();
         KillTimer(hwnd, kTimer);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        if (g_adaptiveTrayIcon) {
+            DestroyIcon(g_adaptiveTrayIcon);
+            g_adaptiveTrayIcon = nullptr;
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -935,10 +1027,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wc.hInstance = instance;
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(g_autoContrastMode);
+    g_trayIconMode = g_autoContrastMode;
+    wc.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, L"TrayWhite",
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, L"TrayWhite - 智能托盘颜色",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 560, 300,
         nullptr, nullptr, instance, nullptr);
     if (!hwnd) { CloseHandle(singleInstance); return 1; }
