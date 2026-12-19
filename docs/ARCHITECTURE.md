@@ -1,23 +1,29 @@
-# TrayWhite V2 Architecture
+# TrayWhite V3 Architecture
 
-## Layers
+## Pipeline
 
-- **App lifecycle**: single-instance process, hidden message-only window, orderly shutdown.
-- **Tray shell**: notification icon and Chinese context menu.
-- **Settings**: mode (Auto/White/Black), startup registration, persisted user preferences.
-- **Surface detection**: independent taskbar and overflow-flyout background sampling.
-- **Decision engine**: luminance classification with hysteresis/debounce to prevent flicker.
-- **Target adapters**: isolated integrations for native clock/date, Wi-Fi, native volume, IME, EarTrumpet, and overflow chevron.
-- **Diagnostics**: structured, rate-limited logs under Downloads.
+1. **Surface discovery** — identify the main taskbar and each overflow/flyout surface independently.
+2. **Background sampling** — estimate effective composited luminance, including transparency and acrylic effects.
+3. **Decision engine** — map luminance to black/white with hysteresis; retain the last known state when a sample is invalid.
+4. **Target adapters** — apply only to explicitly supported icons and text elements.
+5. **Lifecycle manager** — detect Explorer restart, rebind handles, and restore state on shutdown.
+6. **Diagnostics** — rate-limited logs in Downloads; never pollute unrelated user folders.
 
-## Required design constraints
+## Target registry
 
-- Never conflate EarTrumpet's icon with the native Windows volume icon.
-- Never assume taskbar and overflow flyout share the same background.
-- Keep undocumented Explorer internals behind replaceable adapters.
-- Do not recolor arbitrary third-party icons.
-- Restore any changed state and reinitialize after Explorer restarts.
+- Windows clock/date
+- Wi-Fi
+- Native Windows volume
+- Chinese IME indicator
+- EarTrumpet (separate adapter)
+- Overflow chevron
 
-## Current milestone
+No generic recoloring of unrelated third-party icons. Battery and microphone are excluded.
 
-Milestone 0 is a buildable Win32 process/tray-shell scaffold. Target discovery, luminance sampling, color application, settings persistence, startup registration, diagnostics, tests, and runtime validation remain subsequent milestones.
+## Engineering constraints
+
+- Detection, policy, and application are separate modules.
+- Each surface has its own state.
+- No unconditional high-frequency full-tree scanning.
+- Documented Win32 APIs are preferred; undocumented Explorer behavior is isolated behind replaceable adapters.
+- A successful CI build is not proof of correct rendering. Each adapter requires in-session validation on the user's Windows build.
