@@ -137,6 +137,7 @@ struct TargetImageState {
     ImageSource original{ nullptr };
     WriteableBitmap bitmap{ nullptr };
     std::vector<uint8_t> alpha;
+    std::vector<uint8_t> accentMask;
     int desiredMode = 0;
     bool pending = false;
     int64_t sourceChangedToken = 0;
@@ -153,7 +154,8 @@ std::map<HWND, TargetIconState> g_overflowIconStates;
 std::mutex g_overflowIconStatesMutex;
 
 void WriteTintedPixels(const WriteableBitmap& bitmap,
-                       const std::vector<uint8_t>& alpha, int mode) {
+                       const std::vector<uint8_t>& alpha, int mode,
+                       const std::vector<uint8_t>& accentMask = {}) {
     if (!bitmap || alpha.empty()) return;
     auto pixelBuffer = bitmap.PixelBuffer();
     auto access = pixelBuffer.as<IBufferByteAccess>();
@@ -161,8 +163,10 @@ void WriteTintedPixels(const WriteableBitmap& bitmap,
     winrt::check_hresult(access->Buffer(&destination));
     if (!destination) return;
     const bool white = mode == 1;
+    const bool twoTone = accentMask.size() == alpha.size();
     for (size_t i = 0; i < alpha.size(); ++i) {
-        const uint8_t value = white ? alpha[i] : 0;
+        const bool pixelWhite = twoTone ? (accentMask[i] ? white : !white) : white;
+        const uint8_t value = pixelWhite ? alpha[i] : 0;
         destination[i * 4 + 0] = value;
         destination[i * 4 + 1] = value;
         destination[i * 4 + 2] = value;
@@ -231,6 +235,7 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
                     found->second.original = refreshedSource;
                     found->second.bitmap = nullptr;
                     found->second.alpha.clear();
+                    found->second.accentMask.clear();
                     if (found->second.desiredMode == 0) {
                         found->second.pending = false;
                     } else {
@@ -265,8 +270,21 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
         auto reader = DataReader::FromBuffer(pixelsBuffer);
         reader.ReadBytes(bgra);
         std::vector<uint8_t> alpha;
+        std::vector<uint8_t> accentMask;
         alpha.reserve(static_cast<size_t>(width) * height);
-        for (size_t i = 3; i < pixelBytes; i += 4) alpha.push_back(bgra[i]);
+        if (targetKind == 2) accentMask.reserve(static_cast<size_t>(width) * height);
+        size_t greenPixels = 0, neutralPixels = 0;
+        for (size_t i = 0; i < pixelBytes; i += 4) {
+            alpha.push_back(bgra[i + 3]);
+            if (targetKind == 2) {
+                const int blue = bgra[i], green = bgra[i + 1], red = bgra[i + 2];
+                const bool greenDisc = bgra[i + 3] > 8 && green > red + 22 && green > blue + 14;
+                accentMask.push_back(greenDisc ? 1 : 0);
+                if (greenDisc) ++greenPixels;
+                else if (bgra[i + 3] > 8) ++neutralPixels;
+            }
+        }
+        if (targetKind == 2 && (greenPixels < 3 || neutralPixels < 2)) accentMask.clear();
 
         WriteableBitmap tinted(static_cast<int32_t>(width), static_cast<int32_t>(height));
         int desiredMode = 0;
@@ -283,7 +301,7 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
             }
         }
 
-        WriteTintedPixels(tinted, alpha, desiredMode);
+        WriteTintedPixels(tinted, alpha, desiredMode, accentMask);
         {
             std::lock_guard<std::mutex> lock(g_targetImageStatesMutex);
             const auto key = std::make_pair(taskbarWindow, targetKind);
@@ -293,6 +311,7 @@ winrt::fire_and_forget BuildTintedTrayImageAsync(
             found->second.original = originalSource;
             found->second.bitmap = tinted;
             found->second.alpha = std::move(alpha);
+            found->second.accentMask = std::move(accentMask);
             found->second.pending = false;
         }
         image.Source(tinted);
@@ -341,6 +360,7 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
     ImageSource original{ nullptr };
     WriteableBitmap cachedBitmap{ nullptr };
     std::vector<uint8_t> cachedAlpha;
+    std::vector<uint8_t> cachedAccentMask;
     bool startBuild = false;
     bool restoreOnly = false;
     {
@@ -366,6 +386,7 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
                 found->second.original = currentSource;
                 found->second.bitmap = nullptr;
                 found->second.alpha.clear();
+                    found->second.accentMask.clear();
                 found->second.pending = false;
             }
         }
@@ -382,6 +403,7 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
             if (found->second.bitmap) {
                 cachedBitmap = found->second.bitmap;
                 cachedAlpha = found->second.alpha;
+                cachedAccentMask = found->second.accentMask;
             } else if (!found->second.pending) {
                 found->second.pending = true;
                 original = found->second.original;
@@ -427,6 +449,7 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
                     found->second.original = source;
                     found->second.bitmap = nullptr;
                     found->second.alpha.clear();
+                    found->second.accentMask.clear();
                     found->second.pending = false;
                     desiredMode = found->second.desiredMode;
                 }
@@ -448,7 +471,7 @@ void ApplyTargetTrayImage(HWND taskbarWindow, int targetKind,
         // Update the cached pixel buffer in place. Reassigning Image.Source on
         // every probe raises SourceProperty callbacks and can make the tray
         // repeatedly invalidate/rebuild the same icon while its flyout opens.
-        WriteTintedPixels(cachedBitmap, cachedAlpha, mode);
+        WriteTintedPixels(cachedBitmap, cachedAlpha, mode, cachedAccentMask);
         const auto liveSource = image.Source();
         if (!liveSource ||
             winrt::get_unknown(liveSource) != winrt::get_unknown(cachedBitmap)) {
