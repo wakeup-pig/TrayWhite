@@ -1036,6 +1036,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
         AddTrayIcon();
+        Log(L"Startup recovery: restoring any stale tray colors left by an earlier TrayWhite build.");
+        ProbeAllTaskbarXaml(0);
         SetTimer(hwnd, kTimer, 50, nullptr);
         SetStartup(true);
         wchar_t executablePath[MAX_PATH]{};
