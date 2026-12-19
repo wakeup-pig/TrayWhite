@@ -697,7 +697,7 @@ std::wstring NormalizeImeStatusText(std::wstring value) {
     // Windows may expose the visible one-character glyph with surrounding
     // whitespace or zero-width formatting characters in the XAML Text value.
     value.erase(std::remove_if(value.begin(), value.end(), [](wchar_t ch) {
-        return ch == L' ' || ch == L'\\t' || ch == L'\\r' || ch == L'\\n' ||
+        return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' ||
                ch == 0x200B || ch == 0xFEFF;
     }), value.end());
     return value;
