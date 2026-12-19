@@ -22,6 +22,14 @@ void Logger::Write(std::string_view level, std::wstring_view message) noexcept {
             folder = temp;
         }
         const auto path = folder / L"TrayWhite.log";
+        const auto previousPath = folder / L"TrayWhite.previous.log";
+        std::error_code fileError;
+        if (std::filesystem::exists(path, fileError) &&
+            std::filesystem::file_size(path, fileError) > 4 * 1024 * 1024) {
+            std::filesystem::remove(previousPath, fileError);
+            fileError.clear();
+            std::filesystem::rename(path, previousPath, fileError);
+        }
         std::wofstream out(path, std::ios::app);
         if (!out) return;
         SYSTEMTIME now{};
