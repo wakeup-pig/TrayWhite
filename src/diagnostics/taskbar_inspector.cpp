@@ -42,6 +42,13 @@ std::wstring RectText(const RECT& r) {
     return s.str();
 }
 
+bool IsAutomationRoot(const std::wstring& cls) {
+    return cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" ||
+           cls == L"NotifyIconOverflowWindow" ||
+           cls == L"TopLevelWindowForOverflowXamlIsland" ||
+           cls == L"XamlExplorerHostIslandWindow";
+}
+
 bool IsInterestingClass(const std::wstring& cls) {
     static constexpr const wchar_t* names[] = {
         L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
@@ -321,7 +328,7 @@ void Worker() {
         if (now >= nextUiScan) {
             for (const auto& window : windows) {
                 if (!g_running.load()) break;
-                ScanWindow(automation, walker, window);
+                if (IsAutomationRoot(window.className)) ScanWindow(automation, walker, window);
             }
             nextUiScan = now + 2000;
         }
