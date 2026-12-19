@@ -20,9 +20,12 @@
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <wrl.h>
-#include <robuffer.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
+
+struct __declspec(uuid("905A0FEF-BC53-11DF-8C49-001E4FC686DA")) ITrayWhiteBufferByteAccess : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Buffer(BYTE** value) = 0;
+};
 
 using winrt::Windows::UI::Xaml::FrameworkElement;
 using winrt::Windows::UI::Xaml::Controls::Control;
@@ -500,7 +503,7 @@ bool GetBufferBytes(const winrt::Windows::Storage::Streams::IBuffer& buffer,
                     std::uint8_t** bytes) {
     if (!bytes) return false;
     *bytes = nullptr;
-    ComPtr<IBufferByteAccess> access;
+    ComPtr<ITrayWhiteBufferByteAccess> access;
     auto unknown = reinterpret_cast<IUnknown*>(winrt::get_abi(buffer));
     if (!unknown || FAILED(unknown->QueryInterface(IID_PPV_ARGS(&access)))) return false;
     BYTE* raw = nullptr;
