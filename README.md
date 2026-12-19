@@ -20,7 +20,7 @@ The main taskbar and the overflow flyout are sampled independently. Battery, mic
 
 - Samples taskbar and overflow surface pixels every 100 ms and applies a hysteresis-based black/white decision independently to each surface.
 - Uses Microsoft UI Automation to discover Windows 11 XAML taskbar elements, including the clock, network, volume, language indicator, and overflow chevron. The implementation recognizes the known Windows 11 classes and automation labels (for example `SystemTray.OmniButtonLeft`, `SystemTray.OmniButtonRight`, `SystemTray.AccentButton`, `SystemTray.AdaptiveTextBlock`, and `SystemTray.ChevronIconView`).
-- Creates non-activating, click-through layered overlays owned by the relevant Explorer surface. The overlay replaces only recognized target rectangles and leaves other tray icons untouched. It does not inject code into Explorer or third-party processes.
+- Creates non-activating, click-through layered overlays positioned immediately above the relevant Explorer surface in the Z-order. The overlays are unowned top-level windows, avoiding cross-process parent/owner relationships and input-queue attachment. They replace only recognized target rectangles and leave other tray icons untouched; no code is injected into Explorer or third-party processes.
 - Renders the clock/date using the UI Automation clock string when available, preserves the current Chinese/English IME state, and draws monochrome Wi-Fi, volume, EarTrumpet, WeChat-ring, and chevron glyphs.
 - Supports Auto / Force Black / Force White in the Chinese tray menu.
 - Logs UTF-8 diagnostics to the Windows Downloads folder as `TrayWhite.log`, with a 4 MB rotation to `TrayWhite.previous.log`.
