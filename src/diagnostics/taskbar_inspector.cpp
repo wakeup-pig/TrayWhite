@@ -90,7 +90,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     BSTR name = nullptr, cls = nullptr;
     CONTROLTYPEID type = 0;
     RECT rect{};
-    int nativeHandle = 0;
+    UIA_HWND nativeHandle = nullptr;
     element->get_CurrentName(&name);
     element->get_CurrentClassName(&cls);
     element->get_CurrentControlType(&type);
@@ -104,7 +104,7 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     const bool sampled = SampleLuminance(rect, luminance);
     line << L"UIA surface=" << surface << L" depth=" << depth
          << L" type=" << type << L" hwnd=0x" << std::hex
-         << static_cast<unsigned int>(nativeHandle) << std::dec
+         << reinterpret_cast<UINT_PTR>(nativeHandle) << std::dec
          << L" class='" << classText << L"' name='" << nameText
          << L"' rect=" << RectText(rect);
     if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
