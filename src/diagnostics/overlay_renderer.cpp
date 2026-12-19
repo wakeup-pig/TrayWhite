@@ -91,8 +91,8 @@ bool RecolorCapturedPixels(BYTE* bits, int width, int height, IconColor color) {
                 {-radius, radius},  {0, radius},  {radius, radius}
             };
             for (const auto& offset : offsets) {
-                const int sx = std::clamp(x + offset.x, 0, width - 1);
-                const int sy = std::clamp(y + offset.y, 0, height - 1);
+                const int sx = std::clamp(static_cast<int>(x + offset.x), 0, width - 1);
+                const int sy = std::clamp(static_cast<int>(y + offset.y), 0, height - 1);
                 const PixelColor sample = ReadPixel(original.data(), width, sx, sy);
                 sum.r += sample.r;
                 sum.g += sample.g;
