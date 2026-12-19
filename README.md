@@ -18,7 +18,7 @@
 - Uses a thread-specific Explorer `WH_CALLWNDPROC` hook and a separate `TrayWhiteExplorerAdapter.dll` to perform XAML operations on the taskbar UI thread.
 - Reinitializes adapter hooks after Explorer broadcasts `TaskbarCreated`.
 - Samples contrast frequently but throttles Explorer color commands to mode changes or a low-frequency recovery refresh.
-- Writes timestamped logs to `%LOCALAPPDATA%\\TrayWhite\\traywhite.log`.
+- Writes timestamped logs to the Windows **Downloads** known folder as `traywhite.log` (the default folder normally used by Edge); falls back to `%LOCALAPPDATA%\\TrayWhite\\traywhite.log` only if Downloads cannot be resolved. The app displays the resolved log-file path, and **Open log folder** opens its containing folder.
 
 ## Not implemented or not yet validated
 
@@ -49,7 +49,7 @@ GitHub Actions builds Windows x64 binaries using a hosted Windows runner, CMake,
 5. Switch modes repeatedly, and verify that an EarTrumpet volume/icon refresh does not leave a stale or blank image.
 6. Exit TrayWhite and verify that original clock/date colors and image sources return.
 7. Restart Explorer and verify TrayWhite reinitializes without destabilizing the taskbar.
-8. Inspect `%LOCALAPPDATA%\\TrayWhite\\traywhite.log` for UIA target matches, XAML image matches, and render/recolor errors.
+8. Use the tray menu's **Open log folder** command and inspect `traywhite.log` for UIA target matches, XAML image matches, and render/recolor errors.
 
 ## Engineering safety
 
