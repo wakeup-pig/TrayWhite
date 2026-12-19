@@ -66,11 +66,14 @@ DWORD WINAPI DeferredModuleReleaseThread(void* parameter) {
     return 0;
 }
 void MaybeReleaseModulePin() {
+    HMODULE pinned = reinterpret_cast<HMODULE>(
+        InterlockedCompareExchangePointer(
+            reinterpret_cast<PVOID volatile*>(&g_pinnedModule), nullptr, nullptr));
     if (!InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0) ||
         InterlockedCompareExchange(&g_pendingImageOperations, 0, 0) != 0 ||
-        !g_pinnedModule) return;
+        !pinned) return;
     if (InterlockedCompareExchange(&g_modulePinScheduled, 1, 0) != 0) return;
-    HANDLE worker = CreateThread(nullptr, 0, DeferredModuleReleaseThread, g_pinnedModule, 0, nullptr);
+    HANDLE worker = CreateThread(nullptr, 0, DeferredModuleReleaseThread, pinned, 0, nullptr);
     if (worker) CloseHandle(worker);
     else InterlockedExchange(&g_modulePinScheduled, 0);
 }
@@ -1658,12 +1661,17 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     // Keep a temporary module reference only while callbacks or async image
     // renders may still be executing. Cleanup removes every delegate first,
     // then a deferred worker releases this reference after the hook unwinds.
-    if (!g_pinnedModule) {
+    if (!InterlockedCompareExchangePointer(
+            reinterpret_cast<PVOID volatile*>(&g_pinnedModule), nullptr, nullptr)) {
         HMODULE pinnedModule = nullptr;
         if (GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(&TrayWhiteExplorerHook),
-                &pinnedModule)) g_pinnedModule = pinnedModule;
+                &pinnedModule)) {
+            const auto previous = InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID volatile*>(&g_pinnedModule), pinnedModule, nullptr);
+            if (previous) FreeLibrary(pinnedModule);
+        }
     }
     if (code >= 0 && lParam) {
         const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
@@ -1678,7 +1686,6 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                 GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
                 const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
                 if (cleanupMessage && call->message == cleanupMessage) {
-                    ProbeTaskbar(call->hwnd, secondary, 0);
                     CleanupAdapterCallbacks(call->hwnd);
                 } else {
                     ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
