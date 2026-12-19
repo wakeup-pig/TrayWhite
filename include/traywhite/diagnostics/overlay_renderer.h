@@ -21,6 +21,7 @@ struct OverlayTarget {
     HWND parent{};
     RECT screenRect{};
     OverlayKind kind{};
+    Surface surface{Surface::MainTaskbar};
     IconColor color{IconColor::Black};
     std::wstring accessibleName;
 };
@@ -28,6 +29,8 @@ struct OverlayTarget {
 class OverlayRenderer final {
 public:
     static void Update(const std::vector<OverlayTarget>& targets) noexcept;
+    static void SetSurfaceColors(IconColor main, IconColor overflow) noexcept;
+    static void Refresh() noexcept;
     static void Clear() noexcept;
 };
 }
