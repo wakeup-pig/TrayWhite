@@ -46,7 +46,7 @@ using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 using winrt::Windows::UI::Xaml::Media::ImageSource;
 using winrt::Windows::UI::Xaml::Controls::Image;
 using winrt::Windows::UI::Xaml::Controls::Grid;
-using winrt::Windows::UI::Xaml::Shapes::Rectangle;
+using XamlRectangle = winrt::Windows::UI::Xaml::Shapes::Rectangle;
 using winrt::Windows::UI::Xaml::Media::ImageBrush;
 using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
 using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
@@ -564,7 +564,7 @@ struct SavedImageSource {
     winrt::weak_ref<Image> element;
     ImageSource original{ nullptr };
     ImageBrush maskBrush{ nullptr };
-    Rectangle overlay{ nullptr };
+    XamlRectangle overlay{ nullptr };
     winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
     bool opacityCaptured = false;
     double originalOpacityValue = 1.0;
@@ -707,9 +707,13 @@ void RemoveImageTintOverlay(SavedImageSource& saved) {
     if (saved.overlay) {
         try {
             if (auto parent = saved.overlay.Parent().try_as<Grid>()) {
-                uint32_t index = 0;
-                if (parent.Children().IndexOf(saved.overlay, index))
-                    parent.Children().RemoveAt(index);
+                auto children = parent.Children();
+                for (uint32_t index = 0; index < children.Size(); ++index) {
+                    if (children.GetAt(index) == saved.overlay) {
+                        children.RemoveAt(index);
+                        break;
+                    }
+                }
             }
         } catch (...) {}
     }
@@ -774,8 +778,17 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
             return;
         }
 
+        auto children = parent.Children();
         uint32_t index = 0;
-        if (!parent.Children().IndexOf(image, index)) {
+        bool foundImage = false;
+        for (uint32_t childIndex = 0; childIndex < children.Size(); ++childIndex) {
+            if (children.GetAt(childIndex) == image) {
+                index = childIndex;
+                foundImage = true;
+                break;
+            }
+        }
+        if (!foundImage) {
             Log(L"Tray image tint skipped: source image was not found in its parent Grid.");
             return;
         }
@@ -784,7 +797,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         mask.ImageSource(source);
         mask.Stretch(image.Stretch());
 
-        Rectangle overlay;
+        XamlRectangle overlay;
         overlay.Name(L"TrayWhiteImageTintOverlay");
         overlay.Fill(SolidColorBrush(tint));
         overlay.OpacityMask(mask);
@@ -802,9 +815,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         Grid::SetColumn(overlay, Grid::GetColumn(image));
         Grid::SetRowSpan(overlay, Grid::GetRowSpan(image));
         Grid::SetColumnSpan(overlay, Grid::GetColumnSpan(image));
-        Grid::SetZIndex(overlay, Grid::GetZIndex(image) + 1);
-
-        parent.Children().InsertAt(index + 1, overlay);
+        children.InsertAt(index + 1, overlay);
         saved->originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
         saved->originalOpacityValue = image.Opacity();
         saved->opacityCaptured = true;
