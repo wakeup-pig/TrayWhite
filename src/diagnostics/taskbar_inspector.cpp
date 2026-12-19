@@ -173,7 +173,9 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
     if (value.find(L"eartrumpet") != std::wstring::npos)
         return L"EarTrumpet candidate";
     if (value.find(L"隐藏图标") != std::wstring::npos || value.find(L"show hidden") != std::wstring::npos ||
-        value.find(L"overflow chevron") != std::wstring::npos)
+        value.find(L"overflow chevron") != std::wstring::npos ||
+        lowerClass.find(L"systemtray.chevroniconview") == 0 ||
+        lowerClass.find(L"systemtray.normalbutton") == 0)
         return L"Overflow chevron candidate";
     if (value.find(L"quick settings") != std::wstring::npos ||
         value.find(L"快速设置") != std::wstring::npos ||
@@ -181,18 +183,23 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         return L"Wi-Fi/volume group candidate";
     if (value.find(L"网络") != std::wstring::npos || value.find(L"wi-fi") != std::wstring::npos ||
         value.find(L"wifi") != std::wstring::npos || value.find(L"network") != std::wstring::npos ||
-        value.find(L"internet") != std::wstring::npos)
+        value.find(L"internet") != std::wstring::npos ||
+        lowerClass.find(L"systemtray.accentbutton") == 0)
         return L"Wi-Fi candidate";
     if (value.find(L"音量") != std::wstring::npos || value.find(L"volume") != std::wstring::npos ||
-        value.find(L"speakers") != std::wstring::npos || value.find(L"audio") != std::wstring::npos)
+        value.find(L"speakers") != std::wstring::npos || value.find(L"audio") != std::wstring::npos ||
+        lowerClass.find(L"systemtray.omnibuttonright") == 0)
         return L"Native volume candidate";
     if (value.find(L"输入") != std::wstring::npos || value.find(L"ime") != std::wstring::npos ||
         value.find(L"input") != std::wstring::npos || value.find(L"中") != std::wstring::npos ||
         value.find(L"chinese") != std::wstring::npos || value.find(L"pinyin") != std::wstring::npos ||
-        value.find(L"拼音") != std::wstring::npos)
+        value.find(L"拼音") != std::wstring::npos ||
+        value.find(L"languageinnertextblock") != std::wstring::npos ||
+        lowerClass.find(L"systemtray.adaptivetextblock") == 0)
         return L"IME candidate";
     if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
         value.find(L"clock") != std::wstring::npos || value.find(L"date") != std::wstring::npos ||
+        lowerClass.find(L"systemtray.omnibuttonleft") == 0 ||
         lowerClass.find(L"systemtray.omnibutton") == 0)
         return L"Clock/Date candidate";
     if (lowerClass.find(L"systemtray.iconview") == 0)
