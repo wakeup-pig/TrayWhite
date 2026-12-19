@@ -778,7 +778,18 @@ void EnsureImeForegroundObserver(const TextBlock& text) {
         [weak](const DependencyObject&, const DependencyProperty&) {
             if (auto current = weak.get()) {
                 const int mode = g_nativeTrayMode;
-                if (mode != 0) ApplySavedTextForeground(current, mode);
+                if (mode == 0) return;
+                const winrt::Windows::UI::Color color = mode == 1
+                    ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+                    : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+                auto brush = current.Foreground().try_as<SolidColorBrush>();
+                if (!brush || brush.Color().A != color.A ||
+                    brush.Color().R != color.R || brush.Color().G != color.G ||
+                    brush.Color().B != color.B) {
+                    // Do not take g_savedForegroundsMutex here: this callback can
+                    // be raised synchronously by a Foreground assignment.
+                    current.Foreground(SolidColorBrush(color));
+                }
             }
         });
     g_imeForegroundObservers.push_back({ weak, token });
