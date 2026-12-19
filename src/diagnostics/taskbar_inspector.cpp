@@ -24,7 +24,7 @@ std::wstring BstrText(BSTR value) {
 
 std::wstring RectText(const RECT& r) {
     std::wostringstream s;
-    s << L"[" << r.left << L"," << r.top << L " - " << r.right << L"," << r.bottom << L"]";
+    s << L"[" << r.left << L"," << r.top << L" - " << r.right << L"," << r.bottom << L"]";
     return s.str();
 }
 
