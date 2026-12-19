@@ -850,6 +850,24 @@ void ApplyCurrentModeIfNeeded() {
 }
 
 void ReleaseExplorerHooks() {
+    if (!g_explorerHooks.empty()) {
+        const UINT cleanupMessage = RegisterWindowMessageW(
+            L"TrayWhite.ExplorerAdapter.Cleanup.v1");
+        auto requestCleanup = [cleanupMessage](HWND taskbar) {
+            if (!cleanupMessage || !taskbar) return;
+            DWORD_PTR result = 0;
+            const BOOL sent = SendMessageTimeoutW(
+                taskbar, cleanupMessage, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 2500, &result);
+            Log(sent
+                ? L"Explorer adapter cleanup acknowledged before unhook."
+                : L"WARNING: Explorer adapter cleanup did not acknowledge before unhook.");
+        };
+        requestCleanup(FindWindowW(L"Shell_TrayWnd", nullptr));
+        HWND after = nullptr;
+        while ((after = FindWindowExW(nullptr, after, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr)
+            requestCleanup(after);
+    }
     for (auto& state : g_explorerHooks) {
         if (state.hook) UnhookWindowsHookEx(state.hook);
         if (state.module) FreeLibrary(state.module);
@@ -1058,7 +1076,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Paint(hwnd);
         return 0;
     case WM_DESTROY:
-        ProbeAllTaskbarXaml(0);
         ReleaseExplorerHooks();
         ScheduleRuntimeAdapterCleanup();
         KillTimer(hwnd, kTimer);
