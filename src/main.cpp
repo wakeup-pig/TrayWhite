@@ -2,6 +2,7 @@
 #include <shellapi.h>
 #include <string>
 #include "traywhite/diagnostics/logger.h"
+#include "traywhite/diagnostics/taskbar_inspector.h"
 
 namespace {
 constexpr wchar_t kClassName[] = L"TrayWhite.V3.Window";
@@ -79,6 +80,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!hadValue) g_startup = SetStartup(true);
         }
         traywhite::Logger::Write("INFO", L"TrayWhite started. Startup registration initialized.");
+        traywhite::TaskbarInspector::Start();
         return 0;
     }
     if (msg == kTrayCallback) {
@@ -99,6 +101,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_DESTROY) {
+        traywhite::TaskbarInspector::Stop();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         if (g_nid.hIcon) DestroyIcon(g_nid.hIcon);
         traywhite::Logger::Write("INFO", L"TrayWhite stopped.");
