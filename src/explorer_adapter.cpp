@@ -50,6 +50,8 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
+constexpr UINT_PTR kEarTrumpetRefreshTimer = 0x54575250;
+VOID CALLBACK EarTrumpetRefreshTimerProc(HWND hwnd, UINT message, UINT_PTR timerId, DWORD time);
 
 struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
 int g_nativeTrayMode = 2;
@@ -1208,6 +1210,13 @@ void ApplyNativeTrayElementsRecursive(
     bool inControlCenter, bool inLanguageText, bool inLanguageImage,
     bool inEarTrumpet, bool inChevron, bool inWeChat, int& changed);
 
+void ScheduleEarTrumpetDelayedRefresh() {
+    if (g_nativeTrayMode == 0) return;
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (taskbar)
+        SetTimer(taskbar, kEarTrumpetRefreshTimer, 100, EarTrumpetRefreshTimerProc);
+}
+
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
     for (auto it = g_earTrumpetLayoutObservers.begin();
          it != g_earTrumpetLayoutObservers.end();) {
@@ -1250,11 +1259,13 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
         [refreshSubtree](const winrt::Windows::Foundation::IInspectable&,
                          const winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs&) {
             refreshSubtree();
+            ScheduleEarTrumpetDelayedRefresh();
         });
     const auto nameChangedToken = element.RegisterPropertyChangedCallback(
         winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty(),
         [refreshSubtree](const DependencyObject&, const DependencyProperty&) {
             refreshSubtree();
+            ScheduleEarTrumpetDelayedRefresh();
         });
     g_earTrumpetLayoutObservers.push_back(
         { weak, token, wheelToken, nameChangedToken });
@@ -1456,6 +1467,18 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     }
     Log(secondary ? L"----- Secondary taskbar XAML probe end -----"
                   : L"----- Primary taskbar XAML probe end -----");
+}
+
+VOID CALLBACK EarTrumpetRefreshTimerProc(
+    HWND hwnd, UINT, UINT_PTR timerId, DWORD) {
+    KillTimer(hwnd, timerId);
+    if (g_nativeTrayMode == 0 || !IsWindow(hwnd)) return;
+    wchar_t className[128]{};
+    GetClassNameW(hwnd, className, ARRAYSIZE(className));
+    const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+    if (wcscmp(className, L"Shell_TrayWnd") != 0 && !secondary) return;
+    Log(L"EarTrumpet wheel debounce refresh fired; rechecking the current taskbar image source.");
+    ProbeTaskbar(hwnd, secondary, g_nativeTrayMode);
 }
 
 } // namespace
