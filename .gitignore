@@ -1,5 +1,6 @@
-build/
-out/
+/build/
+/dist/
+.vs/
 *.user
 *.suo
 *.log
