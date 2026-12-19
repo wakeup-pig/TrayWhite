@@ -198,7 +198,7 @@ void DrawVolume(HDC dc, int width, int height, COLORREF color) {
 void DrawChevron(HDC dc, int width, int height, COLORREF color) {
     HPEN pen = CreatePen(PS_SOLID, std::max(2, width / 8), color);
     HGDIOBJ old = SelectObject(dc, pen);
-    POINT points[] = {{width/5,height/3},{width/2,height*2/3},{width*4/5,height/3}};
+    POINT points[] = {{width/5,height*2/3},{width/2,height/3},{width*4/5,height*2/3}};
     Polyline(dc, points, ARRAYSIZE(points));
     SelectObject(dc, old);
     DeleteObject(pen);
