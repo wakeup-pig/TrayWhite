@@ -47,6 +47,7 @@ using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 using winrt::Windows::UI::Xaml::Media::ImageSource;
 using winrt::Windows::UI::Xaml::Controls::Image;
 using winrt::Windows::UI::Xaml::Controls::Grid;
+using winrt::Windows::UI::Xaml::Controls::Panel;
 using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
 using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
 using Microsoft::WRL::ComPtr;
@@ -89,7 +90,10 @@ struct AsyncImageOperation {
     }
 };
 
-struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
+struct SavedForeground {
+    winrt::weak_ref<TextBlock> element;
+    winrt::Windows::Foundation::IInspectable originalLocalValue{ nullptr };
+};
 int g_nativeTrayMode = 2;
 
 struct ImeForegroundObserver {
@@ -464,6 +468,27 @@ void WalkXamlTree(const UIElement& element, int depth, int& visited) {
     }
 }
 
+void RestoreLocalPropertyValue(
+    const DependencyObject& element,
+    const DependencyProperty& property,
+    const winrt::Windows::Foundation::IInspectable& originalLocalValue) {
+    try {
+        if (originalLocalValue == DependencyProperty::UnsetValue())
+            element.ClearValue(property);
+        else if (originalLocalValue)
+            element.SetValue(property, originalLocalValue);
+        else
+            element.ClearValue(property);
+    } catch (const winrt::hresult_error& error) {
+        std::wstringstream line;
+        line << L"Dependency property restore failed: HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        Log(L"Dependency property restore failed with an unexpected exception.");
+    }
+}
+
 bool HasSavedForeground(const TextBlock& element) {
     for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
         auto savedElement = it->element.get();
@@ -495,14 +520,18 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
                                 continue;
                             }
                             if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
-                                savedElement.Foreground(it->original);
+                                RestoreLocalPropertyValue(
+                                    savedElement, TextBlock::ForegroundProperty(),
+                                    it->originalLocalValue);
                                 it = g_savedForegrounds.erase(it);
                                 ++changed;
                             } else ++it;
                         }
                     } else {
                         if (!HasSavedForeground(text))
-                            g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
+                            g_savedForegrounds.push_back({
+                                winrt::make_weak(text),
+                                text.ReadLocalValue(TextBlock::ForegroundProperty()) });
                         const winrt::Windows::UI::Color color = mode == 1
                             ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
                             : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
@@ -538,7 +567,7 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
 
 struct SavedControlForeground {
     winrt::weak_ref<Control> element;
-    Brush original{ nullptr };
+    winrt::Windows::Foundation::IInspectable originalLocalValue{ nullptr };
 };
 std::vector<SavedControlForeground> g_savedControlForegrounds;
 std::mutex g_savedControlForegroundsMutex;
@@ -549,7 +578,7 @@ struct ControlForegroundObserver {
 std::vector<ControlForegroundObserver> g_controlForegroundObservers;
 struct SavedIconForeground {
     winrt::weak_ref<IconElement> element;
-    Brush original{ nullptr };
+    winrt::Windows::Foundation::IInspectable originalLocalValue{ nullptr };
 };
 struct IconForegroundObserver {
     winrt::weak_ref<IconElement> element;
@@ -630,6 +659,10 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
         const int requestedHeight = (std::min)(256, (std::max)(1,
             static_cast<int>(std::lround(heightDip * rasterizationScale))));
         co_await rendered.RenderAsync(image, requestedWidth, requestedHeight);
+        if (InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0)) {
+            if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+            co_return;
+        }
         const int width = static_cast<int>(rendered.PixelWidth());
         const int height = static_cast<int>(rendered.PixelHeight());
         if (width <= 0 || height <= 0 || width > 256 || height > 256) {
@@ -639,6 +672,10 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
         }
 
         auto sourceBuffer = co_await rendered.GetPixelsAsync();
+        if (InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0)) {
+            if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+            co_return;
+        }
         std::uint8_t* sourcePixels = nullptr;
         if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
             Log(L"EarTrumpet image recolor skipped: source pixel buffer is inaccessible.");
@@ -677,6 +714,7 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
         (void)channel;
         recolored.Invalidate();
 
+        if (InterlockedCompareExchange(&g_adapterShuttingDown, 0, 0)) co_return;
         auto saved = FindSavedImageSource(image);
         if (!saved) co_return;
         if (saved->sourceGeneration != requestedGeneration || saved->mode != requestedMode) {
@@ -728,7 +766,7 @@ void RemoveImageTintOverlay(SavedImageSource& saved) {
     }
     if (saved.overlay) {
         try {
-            if (auto parent = saved.overlay.Parent().try_as<Grid>()) {
+            if (auto parent = saved.overlay.Parent().try_as<Panel>()) {
                 auto children = parent.Children();
                 for (uint32_t index = 0; index < children.Size(); ++index) {
                     if (children.GetAt(index) == saved.overlay) {
@@ -1023,7 +1061,8 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
                 continue;
             }
             if (winrt::get_abi(saved) == winrt::get_abi(text)) {
-                saved.Foreground(it->original);
+                RestoreLocalPropertyValue(
+                    saved, TextBlock::ForegroundProperty(), it->originalLocalValue);
                 it = g_savedForegrounds.erase(it);
                 Log(L"Restored native tray text foreground.");
             } else {
@@ -1034,7 +1073,9 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
     }
 
     if (!HasSavedForeground(text)) {
-        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
+        g_savedForegrounds.push_back({
+            winrt::make_weak(text),
+            text.ReadLocalValue(TextBlock::ForegroundProperty()) });
     }
     const winrt::Windows::UI::Color color = mode == 1
         ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
@@ -1091,7 +1132,8 @@ void ApplySavedControlForeground(const Control& control, int mode) {
                 continue;
             }
             if (winrt::get_abi(saved) == winrt::get_abi(control)) {
-                saved.Foreground(it->original);
+                RestoreLocalPropertyValue(
+                    saved, Control::ForegroundProperty(), it->originalLocalValue);
                 it = g_savedControlForegrounds.erase(it);
                 Log(L"Restored EarTrumpet tray control foreground.");
             } else {
@@ -1111,7 +1153,8 @@ void ApplySavedControlForeground(const Control& control, int mode) {
     }
     if (!found) {
         g_savedControlForegrounds.push_back(
-            { winrt::make_weak(control), control.Foreground() });
+            { winrt::make_weak(control),
+              control.ReadLocalValue(Control::ForegroundProperty()) });
     }
     const winrt::Windows::UI::Color color = mode == 1
         ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
@@ -1171,13 +1214,18 @@ void ApplySavedIconForeground(const IconElement& icon, int mode) {
     }
     if (mode == 0) {
         if (found != g_savedIconForegrounds.end()) {
-            if (auto saved = found->element.get()) saved.Foreground(found->original);
+            if (auto saved = found->element.get()) {
+                RestoreLocalPropertyValue(
+                    saved, IconElement::ForegroundProperty(), found->originalLocalValue);
+            }
             g_savedIconForegrounds.erase(found);
         }
         return;
     }
     if (found == g_savedIconForegrounds.end()) {
-        g_savedIconForegrounds.push_back({ winrt::make_weak(icon), icon.Foreground() });
+        g_savedIconForegrounds.push_back({
+            winrt::make_weak(icon),
+            icon.ReadLocalValue(IconElement::ForegroundProperty()) });
     }
     const winrt::Windows::UI::Color color = mode == 1
         ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
@@ -1806,19 +1854,28 @@ void CleanupAdapterCallbacks(HWND taskbarWindow) {
     {
         std::lock_guard<std::mutex> lock(g_savedForegroundsMutex);
         for (auto& saved : g_savedForegrounds)
-            if (auto element = saved.element.get()) { try { element.Foreground(saved.original); } catch (...) {} }
+            if (auto element = saved.element.get()) {
+                RestoreLocalPropertyValue(
+                    element, TextBlock::ForegroundProperty(), saved.originalLocalValue);
+            }
         g_savedForegrounds.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_savedControlForegroundsMutex);
         for (auto& saved : g_savedControlForegrounds)
-            if (auto element = saved.element.get()) { try { element.Foreground(saved.original); } catch (...) {} }
+            if (auto element = saved.element.get()) {
+                RestoreLocalPropertyValue(
+                    element, Control::ForegroundProperty(), saved.originalLocalValue);
+            }
         g_savedControlForegrounds.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_savedIconForegroundsMutex);
         for (auto& saved : g_savedIconForegrounds)
-            if (auto element = saved.element.get()) { try { element.Foreground(saved.original); } catch (...) {} }
+            if (auto element = saved.element.get()) {
+                RestoreLocalPropertyValue(
+                    element, IconElement::ForegroundProperty(), saved.originalLocalValue);
+            }
         g_savedIconForegrounds.clear();
     }
 
