@@ -138,14 +138,26 @@ void DrawTextCentered(HDC dc, const wchar_t* text, RECT r, COLORREF color, int h
     DeleteObject(font);
 }
 
-void DrawClock(HDC dc, int width, int height, COLORREF color) {
-    wchar_t timeText[64]{}, dateText[64]{};
-    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, nullptr, timeText, ARRAYSIZE(timeText));
-    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, dateText, ARRAYSIZE(dateText), nullptr);
+void DrawClock(HDC dc, const OverlayTarget& target, int width, int height, COLORREF color) {
+    wchar_t fallbackTime[64]{}, fallbackDate[64]{};
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, nullptr, fallbackTime, ARRAYSIZE(fallbackTime));
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, fallbackDate, ARRAYSIZE(fallbackDate), nullptr);
+    std::wstring timeText = fallbackTime;
+    std::wstring dateText = fallbackDate;
+    const auto split = target.accessibleName.find_first_of(L"\r\n");
+    if (split != std::wstring::npos) {
+        std::wstring first = target.accessibleName.substr(0, split);
+        dateText = target.accessibleName.substr(split + 1);
+        const auto prefix = first.find(L"Clock ");
+        if (prefix != std::wstring::npos) first.erase(prefix, 6);
+        if (!first.empty()) timeText = first;
+        while (!dateText.empty() && (dateText.front() == L' ' || dateText.front() == L'\r' || dateText.front() == L'\n'))
+            dateText.erase(dateText.begin());
+    }
     RECT top{0, 1, width, height / 2 + 1};
     RECT bottom{0, height / 2 - 1, width, height};
-    DrawTextCentered(dc, timeText, top, color, std::max(10, height / 4), true);
-    DrawTextCentered(dc, dateText, bottom, color, std::max(9, height / 5), false);
+    DrawTextCentered(dc, timeText.c_str(), top, color, std::max(10, height / 4), true);
+    DrawTextCentered(dc, dateText.c_str(), bottom, color, std::max(9, height / 5), false);
 }
 
 void DrawWifi(HDC dc, int width, int height, COLORREF color) {
@@ -222,7 +234,7 @@ void DrawWeChat(HDC dc, int width, int height, COLORREF outer) {
 void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
     const COLORREF fg = Foreground(target.color);
     switch (target.kind) {
-    case OverlayKind::ClockDate: DrawClock(dc, width, height, fg); break;
+    case OverlayKind::ClockDate: DrawClock(dc, target, width, height, fg); break;
     case OverlayKind::Wifi: DrawWifi(dc, width, height, fg); break;
     case OverlayKind::WifiVolumeGroup: {
         const int half = width / 2;
