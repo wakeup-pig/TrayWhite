@@ -110,7 +110,8 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
     if (value.find(L"隐藏图标") != std::wstring::npos || value.find(L"Show hidden") != std::wstring::npos)
         return L"Overflow chevron candidate";
     if (value.find(L"时钟") != std::wstring::npos || value.find(L"日期") != std::wstring::npos ||
-        value.find(L"Clock") != std::wstring::npos || value.find(L"Date") != std::wstring::npos)
+        value.find(L"Clock") != std::wstring::npos || value.find(L"Date") != std::wstring::npos ||
+        className.find(L"SystemTray.OmniButton") == 0)
         return L"Clock/Date candidate";
     if (value.find(L"网络") != std::wstring::npos || value.find(L"Wi-Fi") != std::wstring::npos ||
         value.find(L"WiFi") != std::wstring::npos || value.find(L"Network") != std::wstring::npos)
@@ -120,6 +121,8 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
     if (value.find(L"输入") != std::wstring::npos || value.find(L"IME") != std::wstring::npos ||
         value.find(L"Input") != std::wstring::npos || value.find(L"中") != std::wstring::npos)
         return L"IME candidate";
+    if (className.find(L"SystemTray.IconView") == 0)
+        return L"System tray icon collection candidate";
     if (value.find(L"overflow") != std::wstring::npos || value.find(L"Overflow") != std::wstring::npos)
         return L"Overflow surface candidate";
     if (className.find(L"SystemTray.") == 0 || className.find(L"Taskbar.") == 0)
