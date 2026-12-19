@@ -249,6 +249,14 @@ bool Render(Entry& entry) {
     HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
     FillInterpolated(static_cast<BYTE*>(bits), width, height, corners);
     DrawGlyph(memory, entry.target, width, height);
+    // GDI drawing does not preserve the alpha byte in a 32-bit DIB.
+    // The patch is intentionally opaque so it replaces the old glyph cleanly.
+    BYTE* pixelBytes = static_cast<BYTE*>(bits);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            pixelBytes[(static_cast<size_t>(y) * width + x) * 4 + 3] = 255;
+        }
+    }
 
     POINT destination{rect.left, rect.top};
     SIZE size{width, height};
