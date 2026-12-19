@@ -823,7 +823,6 @@ TrayIconTargetRects FindTrayIconTargetRects(HWND taskbar) {
                 targets.flags |= 4;
             }
             element->Release();
-            if ((targets.flags & 7) == 7) break;
         }
     }
 
@@ -1028,6 +1027,14 @@ void AddTrayIcon() {
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
 
+void OpenLogFolder() {
+    std::wstring path = LogPath();
+    const size_t separator = path.find_last_of(L"\\\\/");
+    if (separator != std::wstring::npos) path.resize(separator);
+    if (path.empty()) path = DataDir();
+    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 void Paint(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC dc = BeginPaint(hwnd, &ps);
@@ -1042,7 +1049,7 @@ void Paint(HWND hwnd) {
         L"Image recoloring is experimental and only runs when the tray button name and XAML image bounds match.\r\n"
         L"Unmatched third-party icons are left untouched. Wi-Fi / volume / battery support is not yet validated.\r\n\r\n"
         L"Right-click the tray icon to open the menu.\r\n"
-        L"Log folder: " + DataDir();
+        L"Log file: " + LogPath();
     DrawTextW(dc, message.c_str(), -1, &r, DT_LEFT | DT_TOP | DT_WORDBREAK);
     EndPaint(hwnd, &ps);
 }
@@ -1064,7 +1071,7 @@ void ShowMenu(HWND hwnd) {
     if (cmd == 1) SetMode(Mode::Auto);
     if (cmd == 2) SetMode(Mode::White);
     if (cmd == 3) SetMode(Mode::Black);
-    if (cmd == 4) ShellExecuteW(nullptr, L"open", LogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (cmd == 4) OpenLogFolder();
     if (cmd == 5) DestroyWindow(hwnd);
     if (cmd == 6) {
         InspectTaskbarUi();
