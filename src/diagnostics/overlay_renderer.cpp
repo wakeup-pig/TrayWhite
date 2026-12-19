@@ -374,6 +374,13 @@ void PlaceAboveAnchor(HWND window, HWND anchor, const RECT& rect) {
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
+bool SameTarget(const OverlayTarget& a, const OverlayTarget& b) {
+    return a.parent == b.parent && a.kind == b.kind && a.surface == b.surface &&
+           a.color == b.color && a.screenRect.left == b.screenRect.left &&
+           a.screenRect.top == b.screenRect.top && a.screenRect.right == b.screenRect.right &&
+           a.screenRect.bottom == b.screenRect.bottom && a.accessibleName == b.accessibleName;
+}
+
 bool SameKey(const Entry& entry, const OverlayTarget& target) {
     return entry.target.parent == target.parent && entry.target.kind == target.kind;
 }
@@ -403,8 +410,10 @@ void OverlayRenderer::Update(const std::vector<OverlayTarget>& targets) noexcept
             } else {
                 const size_t index = static_cast<size_t>(it - g_entries.begin());
                 used[index] = true;
-                it->target = target;
-                Render(*it);
+                if (!SameTarget(it->target, target)) {
+                    it->target = target;
+                    Render(*it);
+                }
             }
         }
         for (size_t i = g_entries.size(); i-- > 0;) {
