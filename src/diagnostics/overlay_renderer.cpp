@@ -59,28 +59,46 @@ COLORREF Mix(COLORREF a, COLORREF b, double t) {
                channel(GetBValue(a), GetBValue(b)));
 }
 
-bool ReadBackgroundCorners(const RECT& r, COLORREF (&corners)[4]) {
+bool ReadBackgroundCorners(HWND parent, Surface surface, COLORREF (&corners)[4]) {
+    RECT r{};
+    if (!IsWindow(parent) || !GetWindowRect(parent, &r)) return false;
+    const int width = r.right - r.left;
+    const int height = r.bottom - r.top;
+    if (width < 40 || height < 16) return false;
     HDC screen = GetDC(nullptr);
     if (!screen) return false;
-    const int x0 = r.left + 2, x1 = r.right - 3;
-    const int y0 = r.top + 2, y1 = r.bottom - 3;
-    const POINT p[4] = {{x0,y0},{x1,y0},{x0,y1},{x1,y1}};
-    unsigned count = 0;
-    unsigned red = 0, green = 0, blue = 0;
-    for (int i = 0; i < 4; ++i) {
-        bool valid = false;
-        corners[i] = SamplePixel(screen, p[i].x, p[i].y, valid);
-        if (valid) {
-            red += GetRValue(corners[i]);
-            green += GetGValue(corners[i]);
-            blue += GetBValue(corners[i]);
-            ++count;
+    POINT points[8]{};
+    if (surface == Surface::MainTaskbar) {
+        const int xs[4] = {r.left + width/10, r.left + width/4,
+                           r.left + width*11/20, r.left + width*7/10};
+        const int y1 = r.top + 2, y2 = r.bottom - 3;
+        for (int i = 0; i < 4; ++i) {
+            points[i] = {xs[i], y1};
+            points[i+4] = {xs[i], y2};
         }
+    } else {
+        points[0] = {r.left + 5, r.top + 5};
+        points[1] = {r.right - 6, r.top + 5};
+        points[2] = {r.left + 5, r.bottom - 6};
+        points[3] = {r.right - 6, r.bottom - 6};
+        points[4] = {r.left + width/2, r.top + 5};
+        points[5] = {r.left + width/2, r.bottom - 6};
+        points[6] = {r.left + 5, r.top + height/2};
+        points[7] = {r.right - 6, r.top + height/2};
+    }
+    unsigned count = 0, red = 0, green = 0, blue = 0;
+    for (const auto& p : points) {
+        const COLORREF pixel = GetPixel(screen, p.x, p.y);
+        if (pixel == CLR_INVALID) continue;
+        red += GetRValue(pixel);
+        green += GetGValue(pixel);
+        blue += GetBValue(pixel);
+        ++count;
     }
     ReleaseDC(nullptr, screen);
-    if (count < 2) return false;
-    const COLORREF average = RGB(red / count, green / count, blue / count);
-    for (auto& c : corners) if (c == CLR_INVALID) c = average;
+    if (count < 4) return false;
+    const COLORREF average = RGB(red/count, green/count, blue/count);
+    for (auto& corner : corners) corner = average;
     return true;
 }
 
@@ -238,7 +256,7 @@ bool Render(Entry& entry) {
     if (width < 8 || height < 8 || width > 180 || height > 80) return false;
 
     COLORREF corners[4]{};
-    if (!ReadBackgroundCorners(rect, corners)) return false;
+    if (!ReadBackgroundCorners(entry.target.parent, entry.target.surface, corners)) return false;
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = width;
