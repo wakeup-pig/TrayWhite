@@ -3,6 +3,7 @@
 #include <ole2.h>
 #include <oleauto.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <UIAutomation.h>
 #include <tlhelp32.h>
 #include <cwctype>
@@ -52,25 +53,27 @@ std::wstring DataDir() {
     std::filesystem::create_directories(s, ec);
     return s;
 }
+std::wstring LogPath() {
+    PWSTR downloads = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_CREATE, nullptr, &downloads)) && downloads) {
+        std::wstring path = downloads; CoTaskMemFree(downloads); path += L"\\traywhite.log"; return path;
+    }
+    return DataDir() + L"\\traywhite.log";
+}
 void Log(const std::wstring& msg) {
-    const std::wstring path = DataDir() + L"\\traywhite.log";
-    std::error_code ec;
-    constexpr std::uintmax_t kMaxLogBytes = 1024 * 1024;
-    if (std::filesystem::exists(path, ec) &&
-        std::filesystem::file_size(path, ec) > kMaxLogBytes) {
-        const std::wstring backup = path + L".1";
-        std::filesystem::remove(backup, ec);
-        ec.clear();
-        std::filesystem::rename(path, backup, ec);
+    const std::wstring path = LogPath();
+    std::error_code ec; constexpr std::uintmax_t kMaxLogBytes = 1024 * 1024;
+    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > kMaxLogBytes) {
+        const std::wstring backup = path + L".1"; std::filesystem::remove(backup, ec); ec.clear(); std::filesystem::rename(path, backup, ec);
     }
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    std::wofstream f(path, std::ios::app);
-    if (f) {
-        f << L"[" << now.wYear << L"-" << now.wMonth << L"-" << now.wDay
-          << L" " << now.wHour << L":" << now.wMinute << L":" << now.wSecond
-          << L"] " << msg << L"\n";
-    }
+    SYSTEMTIME now{}; GetLocalTime(&now); std::wstringstream line;
+    line << L"[" << now.wYear << L"-" << now.wMonth << L"-" << now.wDay << L" " << now.wHour << L":" << now.wMinute << L":" << now.wSecond << L"] " << msg << L"\r\n";
+    const std::wstring wide = line.str();
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return; std::string utf8(static_cast<size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, utf8.data(), bytes, nullptr, nullptr);
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) { DWORD written = 0; WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr); CloseHandle(file); }
 }
 std::wstring OneLine(const wchar_t* value) {
     if (!value) return L"";
@@ -1053,16 +1056,16 @@ void ShowMenu(HWND hwnd) {
     if (cmd == 1) SetMode(Mode::Auto);
     if (cmd == 2) SetMode(Mode::White);
     if (cmd == 3) SetMode(Mode::Black);
-    if (cmd == 4) ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (cmd == 4) ShellExecuteW(nullptr, L"open", LogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     if (cmd == 5) DestroyWindow(hwnd);
     if (cmd == 6) {
         InspectTaskbarUi();
-        ShellExecuteW(nullptr, L"open", (DataDir() + L"\\traywhite.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", LogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     if (cmd == 7) {
         Log(L"Starting one-shot, read-only Explorer XAML inspection.");
         ProbeAllTaskbarXaml(EffectiveColorMode());
-        ShellExecuteW(nullptr, L"open", (DataDir() + L"\\traywhite.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", LogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

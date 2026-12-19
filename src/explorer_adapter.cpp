@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <objbase.h>
+#include <shlobj.h>
 #include <unknwn.h>
 #include <winver.h>
 #include <cstdint>
@@ -74,36 +75,24 @@ std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
 
-void Log(const std::wstring& message) {
-    wchar_t localAppData[MAX_PATH]{};
-    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
-    if (length == 0 || length >= ARRAYSIZE(localAppData)) return;
-
-    std::wstring folder = localAppData;
-    folder += L"\\";
-    folder += kLogFolderName;
-    CreateDirectoryW(folder.c_str(), nullptr);
-
-    std::wstring path = folder + L"\\" + kLogFileName;
-    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    wchar_t line[2048]{};
-    swprintf_s(line, L"[ExplorerAdapter %04u-%02u-%02u %02u:%02u:%02u] %s\r\n",
-        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
-        message.c_str());
-
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-    if (bytes > 1) {
-        std::vector<char> utf8(static_cast<size_t>(bytes));
-        WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8.data(), bytes, nullptr, nullptr);
-        DWORD written = 0;
-        WriteFile(file, utf8.data(), static_cast<DWORD>(bytes - 1), &written, nullptr);
+std::wstring LogPath() {
+    PWSTR downloads = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_CREATE, nullptr, &downloads)) && downloads) {
+        std::wstring path = downloads; CoTaskMemFree(downloads); path += L"\\"; path += kLogFileName; return path;
     }
+    wchar_t localAppData[MAX_PATH]{}; const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
+    if (length == 0 || length >= ARRAYSIZE(localAppData)) return L"";
+    std::wstring folder = localAppData; folder += L"\\"; folder += kLogFolderName; CreateDirectoryW(folder.c_str(), nullptr);
+    return folder + L"\\" + kLogFileName;
+}
+void Log(const std::wstring& message) {
+    const std::wstring path = LogPath(); if (path.empty()) return;
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME now{}; GetLocalTime(&now); wchar_t line[2048]{};
+    swprintf_s(line, L"[ExplorerAdapter %04u-%02u-%02u %02u:%02u:%02u] %s\r\n", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, message.c_str());
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes > 1) { std::vector<char> utf8(static_cast<size_t>(bytes)); WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8.data(), bytes, nullptr, nullptr); DWORD written = 0; WriteFile(file, utf8.data(), static_cast<DWORD>(bytes - 1), &written, nullptr); }
     CloseHandle(file);
 }
 
