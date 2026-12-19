@@ -19,8 +19,10 @@
 
 ## Not implemented or not yet validated
 
-- Native network/Wi-Fi, volume, and battery glyph recoloring.
-- Preservation of all native system-tray interactions and visual states after recoloring.
+- Adaptive foreground targeting for the native volume and network/Wi-Fi glyphs, native language text indicator (`中` / `英` / `A`), and the specifically named EarTrumpet notification icon is implemented as an experimental expansion and still requires on-device validation.
+- EarTrumpet image-backed icons may ignore `Foreground`; in that case the current build logs the attempted target but does not use bitmap overlays or touch other app icons.
+- Runtime confirmation that every target's native foreground can be changed without affecting hover/pressed states or other system-tray items.
+- Reliable EarTrumpet recoloring for image-backed notification icons.
 - Reliable Auto classification across fullscreen applications, multiple monitors, dynamic wallpapers, and all TranslucentTB configurations.
 - Runtime compatibility and stability on Windows 11 26H2 build 26300.10251 with TranslucentTB.
 - Explorer restart and application-exit restoration under real-world repeated use.
@@ -46,7 +48,7 @@ GitHub Actions builds Windows x64 binaries using a hosted Windows runner, CMake,
 6. Restart Explorer and verify TrayWhite reinitializes without destabilizing the taskbar.
 7. Inspect `%LOCALAPPDATA%\\TrayWhite\\traywhite.log` for adapter errors and target-element counts.
 
-The current adapter targets only the two named clock/date TextBlocks. It must not be described as modifying the native Wi-Fi/network, volume, or battery icons.
+The adapter targets the two named clock/date TextBlocks plus only the explicitly identified native volume/network glyphs, native language text indicator, and EarTrumpet notification icon. It must not recolor arbitrary third-party icons; WeChat icons are explicitly excluded. Battery and microphone remain out of scope.
 
 ## Engineering safety
 
