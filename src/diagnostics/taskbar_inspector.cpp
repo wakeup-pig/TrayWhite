@@ -23,6 +23,7 @@
 namespace traywhite {
 namespace {
 std::atomic_bool g_running{false};
+std::atomic<DisplayMode> g_displayMode{DisplayMode::Auto};
 std::thread g_worker;
 HWND g_owner = nullptr;
 
@@ -351,7 +352,7 @@ void Worker() {
             const SurfaceSample sample{surface, luminance, true};
             IconColor& previous = isMain ? mainColor : overflowColor;
             bool& initialized = isMain ? mainInitialized : overflowInitialized;
-            const IconColor decided = ColorPolicy::Decide(DisplayMode::Auto, sample, previous, 0.08);
+            const IconColor decided = ColorPolicy::Decide(g_displayMode.load(), sample, previous, 0.08);
             if (!initialized || decided != previous) {
                 previous = decided;
                 initialized = true;
@@ -403,6 +404,10 @@ void TaskbarInspector::Start(HWND owner) noexcept {
         g_running = false;
         Logger::Write("ERROR", L"Could not start taskbar inspector thread.");
     }
+}
+
+void TaskbarInspector::SetMode(DisplayMode mode) noexcept {
+    g_displayMode.store(mode);
 }
 
 void TaskbarInspector::Stop() noexcept {
