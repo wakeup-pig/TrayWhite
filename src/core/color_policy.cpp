@@ -1,19 +1,21 @@
 #include "traywhite/core/color_policy.h"
 #include <algorithm>
+#include <cmath>
 
 namespace traywhite {
 IconColor ColorPolicy::Decide(DisplayMode mode, const SurfaceSample& sample,
                               IconColor previous, double hysteresis) noexcept {
     if (mode == DisplayMode::ForceBlack) return IconColor::Black;
     if (mode == DisplayMode::ForceWhite) return IconColor::White;
-    if (!sample.valid) return previous;
+    if (!sample.valid || !std::isfinite(sample.luminance)) return previous;
 
-    const double threshold = std::clamp(0.50, 0.10, 0.90);
+    constexpr double threshold = 0.50;
     const double band = std::clamp(hysteresis, 0.0, 0.25);
-    if (previous == IconColor::White && sample.luminance < threshold + band)
+    const double luminance = std::clamp(sample.luminance, 0.0, 1.0);
+    if (previous == IconColor::White && luminance < threshold + band)
         return IconColor::White;
-    if (previous == IconColor::Black && sample.luminance > threshold - band)
+    if (previous == IconColor::Black && luminance > threshold - band)
         return IconColor::Black;
-    return sample.luminance >= threshold ? IconColor::Black : IconColor::White;
+    return luminance >= threshold ? IconColor::Black : IconColor::White;
 }
 }
