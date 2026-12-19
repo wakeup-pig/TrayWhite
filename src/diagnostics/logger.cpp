@@ -5,6 +5,7 @@
 #include <fstream>
 #include <string>
 #include <mutex>
+#include <system_error>
 
 namespace traywhite {
 void Logger::Write(std::string_view level, std::wstring_view message) noexcept {
