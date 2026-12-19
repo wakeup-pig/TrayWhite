@@ -97,10 +97,10 @@ bool SampleSurfaceLuminance(const RECT& r, Surface surface, double& luminance) {
     if (!screen) return false;
     POINT points[8]{};
     if (surface == Surface::MainTaskbar) {
-        const int x1 = r.left + width / 10;
-        const int x2 = r.left + width / 4;
-        const int x3 = r.right - width / 4;
-        const int x4 = r.right - width / 10;
+        const int x1 = r.left + width / 20;
+        const int x2 = r.left + width / 5;
+        const int x3 = r.left + width * 2 / 5;
+        const int x4 = r.left + width * 3 / 5;
         // Sample the top/bottom margins, avoiding the centered icon glyph row.
         const int y1 = r.top + 2;
         const int y2 = r.bottom - 3;
