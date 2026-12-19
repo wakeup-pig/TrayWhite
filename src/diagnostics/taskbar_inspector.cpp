@@ -46,7 +46,7 @@ bool IsInterestingClass(const std::wstring& cls) {
         L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
         L"TopLevelWindowForOverflowXamlIsland", L"XamlExplorerHostIslandWindow",
         L"Windows.UI.Core.CoreWindow", L"TrayNotifyWnd", L"SysPager",
-        L"ToolbarWindow32", L"ClockButton", L"Windows.UI.Input.InputSite.WindowClass"
+        L"ToolbarWindow32", L"ClockButton", L"TrayClockWClass", L"Windows.UI.Input.InputSite.WindowClass"
     };
     return std::any_of(std::begin(names), std::end(names), [&](const wchar_t* n) {
         return _wcsicmp(cls.c_str(), n) == 0;
@@ -57,15 +57,18 @@ BOOL CALLBACK EnumTaskbarWindows(HWND hwnd, LPARAM parameter) {
     auto* windows = reinterpret_cast<std::vector<WindowRecord>*>(parameter);
     wchar_t cls[256]{};
     GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
-    if (!IsInterestingClass(cls)) return TRUE;
-    WindowRecord record{};
-    record.hwnd = hwnd;
-    record.className = cls;
-    wchar_t title[256]{};
-    GetWindowTextW(hwnd, title, ARRAYSIZE(title));
-    record.title = title;
-    GetWindowRect(hwnd, &record.rect);
-    windows->push_back(std::move(record));
+    if (IsInterestingClass(cls)) {
+        WindowRecord record{};
+        record.hwnd = hwnd;
+        record.className = cls;
+        wchar_t title[256]{};
+        GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+        record.title = title;
+        GetWindowRect(hwnd, &record.rect);
+        windows->push_back(std::move(record));
+    }
+    if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0)
+        EnumChildWindows(hwnd, EnumTaskbarWindows, parameter);
     return TRUE;
 }
 
