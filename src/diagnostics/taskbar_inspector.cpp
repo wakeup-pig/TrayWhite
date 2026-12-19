@@ -218,6 +218,19 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
     return {};
 }
 
+const wchar_t* OverlayKindName(OverlayKind kind) {
+    switch (kind) {
+    case OverlayKind::ClockDate: return L"ClockDate";
+    case OverlayKind::Wifi: return L"WiFi";
+    case OverlayKind::Volume: return L"NativeVolume";
+    case OverlayKind::WifiVolumeGroup: return L"WiFiVolumeGroup";
+    case OverlayKind::ChineseIme: return L"ChineseIME";
+    case OverlayKind::EarTrumpet: return L"EarTrumpet";
+    case OverlayKind::OverflowChevron: return L"OverflowChevron";
+    }
+    return L"Unknown";
+}
+
 bool ResolveOverlayKind(const std::wstring& hint, OverlayKind& kind) {
     if (hint == L"EarTrumpet candidate") { kind = OverlayKind::EarTrumpet; return true; }
     if (hint == L"Overflow chevron candidate") { kind = OverlayKind::OverflowChevron; return true; }
@@ -349,6 +362,7 @@ void Worker() {
     IconColor overflowColor = IconColor::Black;
     bool mainInitialized = false;
     bool overflowInitialized = false;
+    std::wstring previousTargetSignature;
     ULONGLONG nextUiScan = 0;
     while (g_running.load()) {
         std::vector<WindowRecord> windows;
@@ -382,7 +396,6 @@ void Worker() {
                 break;
             }
         }
-        const bool hasVisibleNotifyOverflow = visibleNotifyOverflow != nullptr;
         for (const auto& window : windows) {
             const bool isMain = window.className == L"Shell_TrayWnd" ||
                                 window.className == L"Shell_SecondaryTrayWnd";
@@ -424,6 +437,29 @@ void Worker() {
                 if (window.className == L"TopLevelWindowForOverflowXamlIsland" && visibleNotifyOverflow)
                     overlayParent = visibleNotifyOverflow;
                 ScanWindow(automation, walker, window, overlayParent, surface, color, targets);
+            }
+            std::wostringstream targetSignature;
+            for (const auto& target : targets) {
+                targetSignature << reinterpret_cast<UINT_PTR>(target.parent) << L":"
+                    << OverlayKindName(target.kind) << L":"
+                    << target.screenRect.left << L"," << target.screenRect.top << L","
+                    << target.screenRect.right << L"," << target.screenRect.bottom << L":"
+                    << static_cast<int>(target.surface) << L";";
+            }
+            const auto currentTargetSignature = targetSignature.str();
+            if (currentTargetSignature != previousTargetSignature) {
+                Logger::Write("TARGET", L"Selected overlay target count=" +
+                    std::to_wstring(targets.size()));
+                for (const auto& target : targets) {
+                    std::wostringstream line;
+                    line << L"kind=" << OverlayKindName(target.kind)
+                         << L" parent=0x" << std::hex << reinterpret_cast<UINT_PTR>(target.parent)
+                         << std::dec << L" rect=" << RectText(target.screenRect)
+                         << L" surface=" << (target.surface == Surface::MainTaskbar ? L"main" : L"overflow")
+                         << L" name='" << target.accessibleName << L"'";
+                    Logger::Write("TARGET", line.str());
+                }
+                previousTargetSignature = currentTargetSignature;
             }
             if (g_owner) {
                 auto* payload = new (std::nothrow) std::vector<OverlayTarget>(std::move(targets));
