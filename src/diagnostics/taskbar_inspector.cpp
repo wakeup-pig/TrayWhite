@@ -50,8 +50,7 @@ std::wstring RectText(const RECT& r) {
 bool IsAutomationRoot(const std::wstring& cls) {
     return cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" ||
            cls == L"NotifyIconOverflowWindow" ||
-           cls == L"TopLevelWindowForOverflowXamlIsland" ||
-           cls == L"XamlExplorerHostIslandWindow";
+           cls == L"TopLevelWindowForOverflowXamlIsland";
 }
 
 bool IsInterestingClass(const std::wstring& cls) {
