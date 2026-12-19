@@ -368,12 +368,18 @@ void Worker() {
             nextUiScan = 0;
         }
 
+        const bool hasVisibleNotifyOverflow = std::any_of(windows.begin(), windows.end(),
+            [](const WindowRecord& w) {
+                return w.className == L"NotifyIconOverflowWindow" && IsWindowVisible(w.hwnd);
+            });
         for (const auto& window : windows) {
             const bool isMain = window.className == L"Shell_TrayWnd" ||
                                 window.className == L"Shell_SecondaryTrayWnd";
             const bool isOverflow = window.className == L"NotifyIconOverflowWindow" ||
                                     window.className == L"TopLevelWindowForOverflowXamlIsland";
             if ((!isMain && !isOverflow) || !IsWindowVisible(window.hwnd)) continue;
+            if (hasVisibleNotifyOverflow &&
+                window.className == L"TopLevelWindowForOverflowXamlIsland") continue;
             double luminance = 0.0;
             const Surface surface = isMain ? Surface::MainTaskbar : Surface::OverflowFlyout;
             if (!SampleSurfaceLuminance(window.rect, surface, luminance)) continue;
@@ -398,6 +404,8 @@ void Worker() {
             for (const auto& window : windows) {
                 if (!g_running.load()) break;
                 if (!IsAutomationRoot(window.className)) continue;
+                if (hasVisibleNotifyOverflow &&
+                    window.className == L"TopLevelWindowForOverflowXamlIsland") continue;
                 const bool isMain = window.className == L"Shell_TrayWnd" ||
                                     window.className == L"Shell_SecondaryTrayWnd";
                 if ((isMain && !mainInitialized) || (!isMain && !overflowInitialized)) continue;
