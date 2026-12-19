@@ -12,8 +12,6 @@ constexpr wchar_t kOverlayClass[] = L"TrayWhite.TaskbarOverlay";
 struct Entry {
     HWND hwnd{};
     OverlayTarget target{};
-    bool positioned{false};
-    bool parentWasVisible{false};
 };
 
 std::vector<Entry> g_entries;
@@ -304,7 +302,6 @@ bool Render(Entry& entry) {
     if (!IsWindow(entry.hwnd)) return false;
     if (!IsWindow(entry.target.parent) || !IsWindowVisible(entry.target.parent)) {
         if (IsWindowVisible(entry.hwnd)) ShowWindow(entry.hwnd, SW_HIDE);
-        entry.parentWasVisible = false;
         return false;
     }
     RECT rect = entry.target.screenRect;
@@ -357,19 +354,36 @@ bool Render(Entry& entry) {
     ReleaseDC(nullptr, screen);
     if (!updated) return false;
 
-    // Keep the overlay unowned: creating a cross-process owner relationship with
-    // Explorer would attach input queues. Place it immediately above its surface
-    // in the Z-order, below any flyouts/tooltips already above that surface.
-    if (!entry.positioned || !entry.parentWasVisible) {
-        SetWindowPos(entry.hwnd, entry.target.parent, rect.left, rect.top, width, height,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        entry.positioned = true;
-        entry.parentWasVisible = true;
+    // Keep the overlay unowned to avoid cross-process input-queue attachment.
+    // Insert it immediately above the taskbar surface, but below any popup that
+    // is already above that surface (calendar, tooltip, or overflow flyout).
+    if (!IsAboveAnchor(entry.hwnd, entry.target.parent)) {
+        PlaceAboveAnchor(entry.hwnd, entry.target.parent, rect);
     } else if (!IsWindowVisible(entry.hwnd)) {
         SetWindowPos(entry.hwnd, nullptr, rect.left, rect.top, width, height,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     return true;
+}
+
+bool IsAboveAnchor(HWND window, HWND anchor) {
+    HWND current = GetWindow(anchor, GW_HWNDPREV);
+    for (unsigned depth = 0; current && depth < 128; ++depth) {
+        if (current == window) return true;
+        current = GetWindow(current, GW_HWNDPREV);
+    }
+    return false;
+}
+
+void PlaceAboveAnchor(HWND window, HWND anchor, const RECT& rect) {
+    HWND insertAfter = GetWindow(anchor, GW_HWNDPREV);
+    if (!insertAfter) {
+        const LONG_PTR style = GetWindowLongPtrW(anchor, GWL_EXSTYLE);
+        insertAfter = (style & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_TOP;
+    }
+    SetWindowPos(window, insertAfter, rect.left, rect.top,
+                 rect.right - rect.left, rect.bottom - rect.top,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 bool SameKey(const Entry& entry, const OverlayTarget& target) {
