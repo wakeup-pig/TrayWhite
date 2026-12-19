@@ -522,7 +522,9 @@ struct SavedImageSource {
     bool pending = false;
     std::int64_t sourceChangedToken = 0;
     std::uint64_t sourceGeneration = 0;
+    winrt::event_token imageOpenedToken{};
     bool imageOpenedRegistered = false;
+    bool waitingForImageOpened = false;
 };
 std::vector<SavedImageSource> g_savedImageSources;
 
@@ -610,6 +612,9 @@ winrt::fire_and_forget RecolorEarTrumpetImageAsync(
         if (saved->sourceGeneration != requestedGeneration || saved->mode != requestedMode) {
             const int latestMode = saved->mode;
             saved->pending = false;
+            // A newer HICON was assigned but has not completed ImageOpened yet.
+            // Never capture its uninitialized/stale frame.
+            if (saved->waitingForImageOpened) co_return;
             ApplyEarTrumpetImage(image, latestMode);
             co_return;
         }
@@ -646,7 +651,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
     // which case RenderTargetBitmap.RenderAsync can capture the stale/black frame.
     if (!saved->imageOpenedRegistered) {
         const auto weak = winrt::make_weak(image);
-        image.ImageOpened(
+        saved->imageOpenedToken = image.ImageOpened(
             [weak](const winrt::Windows::Foundation::IInspectable&,
                    const winrt::Windows::UI::Xaml::RoutedEventArgs&) {
                 if (auto openedImage = weak.get()) {
@@ -654,15 +659,18 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
                     if (!state) return;
                     const auto current = openedImage.Source();
                     const auto currentIdentity = current ? winrt::get_abi(current) : nullptr;
+                    const auto originalIdentity = state->original
+                        ? winrt::get_abi(state->original) : nullptr;
                     const auto recoloredIdentity = state->recoloredSource
                         ? winrt::get_abi(state->recoloredSource) : nullptr;
-                    // Ignore ImageOpened raised by TrayWhite's own monochrome
-                    // WriteableBitmap. Retry only when EarTrumpet's source is live.
-                    if (currentIdentity && currentIdentity != recoloredIdentity) {
-                        if (state->pending) {
-                            state->pending = false;
-                            ++state->sourceGeneration;
-                        }
+                    // ImageOpened is the reliable point at which the replacement
+                    // HICON-backed source is ready to render. Ignore our own bitmap.
+                    if (currentIdentity && currentIdentity != recoloredIdentity &&
+                        currentIdentity == originalIdentity && state->waitingForImageOpened) {
+                        state->waitingForImageOpened = false;
+                        state->pending = false;
+                        ++state->sourceGeneration;
+                        Log(L"EarTrumpet replacement HICON finished loading; applying current tray color.");
                         ApplyEarTrumpetImage(openedImage, g_nativeTrayMode);
                     }
                 }
@@ -675,8 +683,24 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved->sourceChangedToken = image.RegisterPropertyChangedCallback(
             Image::SourceProperty(),
             [weak](const DependencyObject&, const DependencyProperty&) {
-                if (auto changedImage = weak.get())
-                    ApplyEarTrumpetImage(changedImage, g_nativeTrayMode);
+                if (auto changedImage = weak.get()) {
+                    auto state = FindSavedImageSource(changedImage);
+                    if (!state) return;
+                    const auto currentSource = changedImage.Source();
+                    const auto currentIdentity = currentSource
+                        ? winrt::get_abi(currentSource) : nullptr;
+                    const auto recoloredIdentity = state->recoloredSource
+                        ? winrt::get_abi(state->recoloredSource) : nullptr;
+                    if (currentIdentity && currentIdentity != recoloredIdentity) {
+                        state->original = currentSource;
+                        state->recoloredSource = nullptr;
+                        state->mode = 0;
+                        state->pending = false;
+                        state->waitingForImageOpened = true;
+                        ++state->sourceGeneration;
+                        Log(L"EarTrumpet source changed; waiting for ImageOpened before recoloring.");
+                    }
+                }
             });
     }
 
@@ -693,7 +717,10 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved->original = currentSource;
         saved->recoloredSource = nullptr;
         saved->mode = 0;
+        saved->pending = false;
+        saved->waitingForImageOpened = true;
         ++saved->sourceGeneration;
+        Log(L"EarTrumpet new source detected during traversal; waiting for ImageOpened.");
     }
 
     if (mode == 0) {
@@ -701,6 +728,12 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved->recoloredSource = nullptr;
         saved->mode = 0;
         saved->pending = false;
+        saved->waitingForImageOpened = false;
+        return;
+    }
+
+    if (saved->waitingForImageOpened) {
+        saved->mode = mode;
         return;
     }
 
@@ -1027,18 +1060,24 @@ void ApplyNativeTrayElementsRecursive(
             // AdaptiveTextBlock parent. Setting only its child TextBlock was
             // insufficient on builds where the adaptive parent reapplies its
             // theme foreground after taskbar updates.
-            if (!nextWeChat && frameworkName == L"LanguageInnerTextBlock") {
+            if (!nextWeChat &&
+                (frameworkName == L"LanguageInnerTextBlock" ||
+                 (nextChevron && frameworkName == L"Base"))) {
                 if (auto languageControl = framework.try_as<Control>()) {
                     ApplySavedControlForeground(languageControl, mode);
                     EnsureControlForegroundObserver(languageControl);
                     ++changed;
-                    Log(L"Windows language AdaptiveTextBlock foreground updated/restored.");
+                    Log(nextChevron
+                        ? L"Windows chevron AdaptiveTextBlock Base foreground updated/restored."
+                        : L"Windows language AdaptiveTextBlock foreground updated/restored.");
                 }
                 if (auto languageText = framework.try_as<TextBlock>()) {
                     ApplySavedTextForeground(languageText, mode);
                     EnsureImeForegroundObserver(languageText);
                     ++changed;
-                    Log(L"Windows language parent TextBlock foreground updated/restored.");
+                    Log(nextChevron
+                        ? L"Windows chevron AdaptiveTextBlock parent TextBlock foreground updated/restored."
+                        : L"Windows language parent TextBlock foreground updated/restored.");
                 }
             }
 
@@ -1099,8 +1138,11 @@ void ApplyNativeTrayElementsRecursive(
                 // or a width above 64 on scaled/multi-monitor configurations.
                 const bool nativeLanguageIndicator =
                     IsImeStatusText(value) || nextLanguageText;
+                const bool nativeChevronText =
+                    nextChevron && frameworkName == L"InnerTextBlock";
                 const bool earTrumpetText = nextEarTrumpet;
-                if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
+                if (nativeVolumeOrNetwork || nativeLanguageIndicator ||
+                    nativeChevronText || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
                     EnsureImeForegroundObserver(text);
                     ++changed;
@@ -1108,11 +1150,15 @@ void ApplyNativeTrayElementsRecursive(
                         Log(IsVolumeGlyph(value)
                             ? L"Native volume glyph foreground updated/restored."
                             : L"Native network glyph foreground updated/restored.");
+                    } else if (nativeChevronText) {
+                        Log(L"Windows tray overflow chevron AdaptiveTextBlock InnerTextBlock foreground updated/restored.");
                     } else if (nativeLanguageIndicator) {
                         std::wstringstream imeLine;
                         imeLine << L"Native IME glyph '" << value
-                                << L"' foreground updated/restored; size="
-                                << glyphWidth << L"x" << glyphHeight
+                                << L"' foreground updated/restored; class="
+                                << winrt::get_class_name(framework).c_str()
+                                << L" name=" << frameworkName
+                                << L" size=" << glyphWidth << L"x" << glyphHeight
                                 << L" languageAncestor=" << (nextLanguageText ? L"yes" : L"no");
                         Log(imeLine.str());
                     } else {
