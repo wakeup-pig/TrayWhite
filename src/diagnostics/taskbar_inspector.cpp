@@ -128,18 +128,22 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
                 unsigned& count, IUIAutomationTreeWalker* walker) {
     if (!element || depth > 10 || count >= 700) return;
     ++count;
-    BSTR name = nullptr, cls = nullptr;
+    BSTR name = nullptr, cls = nullptr, automationId = nullptr, helpText = nullptr;
     CONTROLTYPEID type = 0;
     RECT rect{};
     UIA_HWND nativeHandle = nullptr;
     element->get_CurrentName(&name);
     element->get_CurrentClassName(&cls);
+    element->get_CurrentAutomationId(&automationId);
+    element->get_CurrentHelpText(&helpText);
     element->get_CurrentControlType(&type);
     element->get_CurrentBoundingRectangle(&rect);
     element->get_CurrentNativeWindowHandle(&nativeHandle);
     const std::wstring nameText = BstrText(name);
     const std::wstring classText = BstrText(cls);
-    const auto hint = TargetHint(nameText, classText);
+    const std::wstring automationText = BstrText(automationId);
+    const std::wstring helpTextValue = BstrText(helpText);
+    const auto hint = TargetHint(nameText + L" " + automationText + L" " + helpTextValue, classText);
     double luminance = 0.0;
     const bool sampled = hint.empty() ? false : SampleLuminance(rect, luminance);
 
@@ -147,11 +151,14 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surface, unsigned 
     line << L"UIA surface=" << surface << L" depth=" << depth
          << L" type=" << type << L" hwnd=0x" << std::hex
          << reinterpret_cast<UINT_PTR>(nativeHandle) << std::dec
-         << L" class='" << classText << L"' name='" << nameText
+         << L" class='" << classText << L"' automationId='" << automationText
+         << L"' name='" << nameText << L"' help='" << helpTextValue
          << L"' rect=" << RectText(rect);
     if (!hint.empty()) line << L" target_hint='" << hint << L"'";
     if (sampled) line << L" corner_luminance=" << std::fixed << std::setprecision(3) << luminance;
-    Logger::Write("UIA", line.str());
+    const bool taskbarNode = depth <= 2 || !hint.empty() ||
+        classText.find(L"SystemTray.") == 0 || classText.find(L"Taskbar.") == 0;
+    if (taskbarNode) Logger::Write("UIA", line.str());
 
     if (depth >= 10 || count >= 700) return;
     IUIAutomationElement* child = nullptr;
@@ -231,7 +238,7 @@ void Worker() {
             if (!g_running.load()) break;
             ScanWindow(automation, walker, window);
         }
-        for (int i = 0; i < 20 && g_running.load(); ++i) Sleep(100);
+        for (int i = 0; i < 50 && g_running.load(); ++i) Sleep(100);
     }
     walker->Release();
     automation->Release();
