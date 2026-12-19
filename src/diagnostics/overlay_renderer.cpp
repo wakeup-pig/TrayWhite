@@ -239,9 +239,22 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
     }
     case OverlayKind::Volume:
     case OverlayKind::EarTrumpet: DrawVolume(dc, width, height, fg); break;
-    case OverlayKind::ChineseIme:
-        DrawTextCentered(dc, L"中", RECT{0,0,width,height}, fg, std::max(10, height*2/3), true);
+    case OverlayKind::ChineseIme: {
+        std::wstring label = target.accessibleName;
+        std::wstring lower = label;
+        if (!lower.empty()) CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+        if (lower.find(L"英") != std::wstring::npos || lower.find(L"english") != std::wstring::npos ||
+            lower == L"eng" || lower == L"en") {
+            label = L"英";
+        } else if (lower.find(L"中") != std::wstring::npos || lower.find(L"chinese") != std::wstring::npos ||
+                   lower.find(L"pinyin") != std::wstring::npos || lower.empty()) {
+            label = L"中";
+        } else if (label.size() > 2) {
+            label = L"中";
+        }
+        DrawTextCentered(dc, label.c_str(), RECT{0,0,width,height}, fg, std::max(10, height*2/3), true);
         break;
+    }
     case OverlayKind::WeChatIme: DrawWeChat(dc, width, height, fg); break;
     case OverlayKind::OverflowChevron: DrawChevron(dc, width, height, fg); break;
     }
