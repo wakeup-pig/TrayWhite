@@ -258,7 +258,8 @@ void LogElement(IUIAutomationElement* element, const wchar_t* surfaceName, Surfa
         });
         if (duplicate == targets.end()) {
             targets.push_back(OverlayTarget{parent, rect, overlayKind, surface, color, nameText});
-        } else if (overlayKind == OverlayKind::OverflowChevron) {
+        } else if (overlayKind != OverlayKind::ClockDate &&
+                   overlayKind != OverlayKind::WifiVolumeGroup) {
             const long newArea = (rect.right - rect.left) * (rect.bottom - rect.top);
             const long oldArea = (duplicate->screenRect.right - duplicate->screenRect.left) *
                                  (duplicate->screenRect.bottom - duplicate->screenRect.top);
