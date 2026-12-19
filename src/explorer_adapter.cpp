@@ -17,6 +17,10 @@
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <wrl.h>
+#include <robuffer.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
 
@@ -28,6 +32,11 @@ using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
 using winrt::Windows::UI::Xaml::UIElement;
 using winrt::Windows::UI::Xaml::XamlRoot;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
+using winrt::Windows::UI::Xaml::Media::ImageSource;
+using winrt::Windows::UI::Xaml::Controls::Image;
+using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
+using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
+using Microsoft::WRL::ComPtr;
 
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
@@ -466,6 +475,142 @@ struct SavedControlForeground {
 std::vector<SavedControlForeground> g_savedControlForegrounds;
 std::mutex g_savedControlForegroundsMutex;
 
+
+struct SavedImageSource {
+    winrt::weak_ref<Image> element;
+    ImageSource original{ nullptr };
+    int mode = 0;
+    bool pending = false;
+};
+std::vector<SavedImageSource> g_savedImageSources;
+
+SavedImageSource* FindSavedImageSource(const Image& image) {
+    const auto identity = winrt::get_abi(image);
+    for (auto& saved : g_savedImageSources) {
+        auto current = saved.element.get();
+        if (current && winrt::get_abi(current) == identity) return &saved;
+    }
+    return nullptr;
+}
+
+bool GetBufferBytes(const winrt::Windows::Storage::Streams::IBuffer& buffer,
+                    std::uint8_t** bytes) {
+    if (!bytes) return false;
+    *bytes = nullptr;
+    ComPtr<IBufferByteAccess> access;
+    auto unknown = reinterpret_cast<IUnknown*>(winrt::get_abi(buffer));
+    if (!unknown || FAILED(unknown->QueryInterface(IID_PPV_ARGS(&access)))) return false;
+    BYTE* raw = nullptr;
+    if (FAILED(access->Buffer(&raw)) || !raw) return false;
+    *bytes = raw;
+    return true;
+}
+
+winrt::fire_and_forget RecolorEarTrumpetImageAsync(
+    winrt::weak_ref<Image> weakImage, int requestedMode) {
+    auto image = weakImage.get();
+    if (!image) co_return;
+
+    try {
+        RenderTargetBitmap rendered;
+        co_await rendered.RenderAsync(image);
+        const int width = static_cast<int>(rendered.PixelWidth());
+        const int height = static_cast<int>(rendered.PixelHeight());
+        if (width <= 0 || height <= 0 || width > 256 || height > 256) {
+            Log(L"EarTrumpet image recolor skipped: unexpected rendered dimensions.");
+            if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+            co_return;
+        }
+
+        auto sourceBuffer = co_await rendered.GetPixelsAsync();
+        std::uint8_t* sourcePixels = nullptr;
+        if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
+            Log(L"EarTrumpet image recolor skipped: source pixel buffer is inaccessible.");
+            if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+            co_return;
+        }
+
+        const size_t requiredBytes = static_cast<size_t>(width) *
+                                     static_cast<size_t>(height) * 4;
+        if (sourceBuffer.Length() < requiredBytes) {
+            Log(L"EarTrumpet image recolor skipped: source pixel buffer is too small.");
+            if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+            co_return;
+        }
+
+        WriteableBitmap recolored(width, height);
+        auto targetBuffer = recolored.PixelBuffer();
+        std::uint8_t* targetPixels = nullptr;
+        if (!GetBufferBytes(targetBuffer, &targetPixels)) {
+            Log(L"EarTrumpet image recolor skipped: target pixel buffer is inaccessible.");
+            if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+            co_return;
+        }
+
+        // RenderTargetBitmap returns premultiplied BGRA pixels. Preserve every
+        // alpha value (including antialiasing) and replace only visible RGB.
+        std::memcpy(targetPixels, sourcePixels, requiredBytes);
+        const std::uint8_t channel = requestedMode == 1 ? 255 : 0;
+        for (size_t i = 0; i < requiredBytes; i += 4) {
+            const std::uint8_t alpha = sourcePixels[i + 3];
+            targetPixels[i + 0] = requestedMode == 1 ? alpha : 0;
+            targetPixels[i + 1] = requestedMode == 1 ? alpha : 0;
+            targetPixels[i + 2] = requestedMode == 1 ? alpha : 0;
+            targetPixels[i + 3] = alpha;
+        }
+        (void)channel;
+        recolored.Invalidate();
+
+        auto saved = FindSavedImageSource(image);
+        if (!saved) co_return;
+        if (saved->mode != requestedMode) {
+            const int latestMode = saved->mode;
+            saved->pending = false;
+            ApplyEarTrumpetImage(image, latestMode);
+            co_return;
+        }
+
+        image.Source(recolored);
+        saved->pending = false;
+        Log(requestedMode == 1
+            ? L"EarTrumpet tray image recolored white using its alpha mask."
+            : L"EarTrumpet tray image recolored black using its alpha mask.");
+    } catch (const winrt::hresult_error& error) {
+        if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+        std::wstringstream line;
+        line << L"EarTrumpet image recolor failed: HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        if (auto saved = FindSavedImageSource(image)) saved->pending = false;
+        Log(L"EarTrumpet image recolor failed with an unexpected exception.");
+    }
+}
+
+void ApplyEarTrumpetImage(const Image& image, int mode) {
+    auto saved = FindSavedImageSource(image);
+    if (!saved) {
+        g_savedImageSources.push_back(
+            { winrt::make_weak(image), image.Source(), 0, false });
+        saved = &g_savedImageSources.back();
+    }
+
+    saved->mode = mode;
+    if (mode == 0) {
+        image.Source(saved->original);
+        saved->pending = false;
+        return;
+    }
+    if (saved->pending) return;
+
+    saved->pending = true;
+    // Always render from the untouched original source, never from the
+    // previously recolored bitmap, so black/white switching remains lossless.
+    image.Source(saved->original);
+    RecolorEarTrumpetImageAsync(winrt::make_weak(image), mode);
+}
+
+
 bool IsVolumeGlyph(const std::wstring& value) {
     if (value.size() != 1) return false;
     switch (value[0]) {
@@ -491,6 +636,11 @@ bool IsNetworkGlyph(const std::wstring& value) {
         return true;
     default: return false;
     }
+}
+
+
+bool IsImeStatusText(const std::wstring& value) {
+    return value == L"中" || value == L"英" || value == L"A";
 }
 
 bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
@@ -599,8 +749,12 @@ void ApplyNativeTrayElementsRecursive(
             if (name == L"ControlCenterButton") nextControlCenter = true;
             // Windows builds differ: LanguageTextIconContent may be exposed as
             // either the runtime class or the FrameworkElement name.
-            if (ContainsInsensitive(std::wstring(className.c_str()), L"LanguageTextIconContent") ||
-                ContainsInsensitive(std::wstring(name.c_str()), L"LanguageTextIconContent"))
+            // Windows 11 exposes the language switcher as
+            // SystemTray.TextIconContent, not LanguageTextIconContent.
+            // Only the actual 中 / 英 / A text glyph is recolored below.
+            if (ContainsInsensitive(std::wstring(className.c_str()), L"SystemTray.TextIconContent") ||
+                ContainsInsensitive(std::wstring(className.c_str()), L"TextIconContent") ||
+                ContainsInsensitive(std::wstring(name.c_str()), L"TextIconContent"))
                 nextLanguageText = true;
 
             std::wstring accessibleName;
@@ -622,13 +776,20 @@ void ApplyNativeTrayElementsRecursive(
                 nextEarTrumpet = true;
             }
 
-            // Recolor only foreground-capable descendants inside the
-            // explicitly identified EarTrumpet icon subtree. ImageIcon bitmap
-            // pixels are intentionally not altered by this operation.
+            // EarTrumpet registers a notification-area image icon. Its visible
+            // pixels are rendered by SystemTray.ImageIconContent > Grid > Image,
+            // so changing Foreground on a parent Control cannot recolor it.
+            // Rebuild only the identified EarTrumpet Image as a monochrome
+            // WriteableBitmap while preserving the original alpha mask.
             if (!nextWeChat && nextEarTrumpet) {
                 auto control = framework.try_as<Control>();
                 if (control) {
                     ApplySavedControlForeground(control, mode);
+                    ++changed;
+                }
+                auto image = framework.try_as<Image>();
+                if (image) {
+                    ApplyEarTrumpetImage(image, mode);
                     ++changed;
                 }
             }
@@ -638,7 +799,8 @@ void ApplyNativeTrayElementsRecursive(
                 const std::wstring value(text.Text().c_str());
                 const bool nativeVolumeOrNetwork = nextControlCenter &&
                     (IsVolumeGlyph(value) || IsNetworkGlyph(value));
-                const bool nativeLanguageIndicator = nextLanguageText;
+                const bool nativeLanguageIndicator = nextLanguageText &&
+                    IsImeStatusText(value);
                 const bool earTrumpetText = nextEarTrumpet;
                 if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
