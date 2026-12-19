@@ -41,13 +41,13 @@ void Logger::Write(std::string_view level, std::wstring_view message) noexcept {
         const int byteCount = WideCharToMultiByte(CP_UTF8, 0, line.data(),
             static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
         if (byteCount <= 0) return;
-        std::string utf8(static_cast<size_t>(byteCount), '\\0');
+        std::string utf8(static_cast<size_t>(byteCount), '\0');
         if (WideCharToMultiByte(CP_UTF8, 0, line.data(), static_cast<int>(line.size()),
             utf8.data(), byteCount, nullptr, nullptr) != byteCount) return;
         std::ofstream out(path, std::ios::binary | std::ios::app);
         if (!out) return;
         out.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
-        out.write("\\r\\n", 2);
+        out.write("\r\n", 2);
     } catch (...) {}
 }
 }
