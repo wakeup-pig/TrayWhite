@@ -174,12 +174,16 @@ std::wstring TargetHint(const std::wstring& name, const std::wstring& className)
         value.find(L"Clock") != std::wstring::npos || value.find(L"Date") != std::wstring::npos)
         return L"Clock/Date candidate";
     if (value.find(L"网络") != std::wstring::npos || value.find(L"Wi-Fi") != std::wstring::npos ||
-        value.find(L"WiFi") != std::wstring::npos || value.find(L"Network") != std::wstring::npos)
+        value.find(L"WiFi") != std::wstring::npos || value.find(L"Network") != std::wstring::npos ||
+        value.find(L"Internet") != std::wstring::npos)
         return L"Wi-Fi candidate";
-    if (value.find(L"音量") != std::wstring::npos || value.find(L"Volume") != std::wstring::npos)
+    if (value.find(L"音量") != std::wstring::npos || value.find(L"Volume") != std::wstring::npos ||
+        value.find(L"Speakers") != std::wstring::npos || value.find(L"Audio") != std::wstring::npos)
         return L"Native volume candidate";
     if (value.find(L"输入") != std::wstring::npos || value.find(L"IME") != std::wstring::npos ||
-        value.find(L"Input") != std::wstring::npos || value.find(L"中") != std::wstring::npos)
+        value.find(L"Input") != std::wstring::npos || value.find(L"中") != std::wstring::npos ||
+        value.find(L"Chinese") != std::wstring::npos || value.find(L"Pinyin") != std::wstring::npos ||
+        value.find(L"拼音") != std::wstring::npos)
         return L"IME candidate";
     if (className.find(L"SystemTray.OmniButton") == 0)
         return L"Clock/Date candidate";
