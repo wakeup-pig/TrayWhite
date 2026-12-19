@@ -4,7 +4,7 @@
 #define AppExeName "TrayWhite.exe"
 
 [Setup]
-AppId={{B7B5A7D2-21EF-4A7C-8A40-TRAYWHITE0030}
+AppId={{B7B5A7D2-21EF-4A7C-8A40-123456789030}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
