@@ -618,17 +618,25 @@ void ApplyEarTrumpetImage(const Image& image, int mode) {
         saved->mode = 0;
     }
 
-    saved->mode = mode;
     if (mode == 0) {
         if (currentIdentity != originalIdentity) image.Source(saved->original);
         saved->recoloredSource = nullptr;
+        saved->mode = 0;
         saved->pending = false;
         return;
     }
-    if (!saved->pending && saved->mode == mode &&
-        recoloredIdentity && currentIdentity == recoloredIdentity) return;
-    if (saved->pending) return;
 
+    // Do not overwrite the last successfully rendered mode before comparing it.
+    // The old ordering assigned saved->mode = mode first, making every existing
+    // recolored image look up-to-date and preventing black/white transitions.
+    if (saved->pending) {
+        saved->mode = mode; // async completion will retry with this latest mode
+        return;
+    }
+    if (recoloredIdentity && currentIdentity == recoloredIdentity &&
+        saved->mode == mode) return;
+
+    saved->mode = mode;
     saved->pending = true;
     // Render the currently displayed image without swapping the visible source.
     // A previously recolored bitmap retains the exact original alpha mask, so
@@ -820,8 +828,17 @@ void ApplyNativeTrayElementsRecursive(
                 const std::wstring value(text.Text().c_str());
                 const bool nativeVolumeOrNetwork = nextControlCenter &&
                     (IsVolumeGlyph(value) || IsNetworkGlyph(value));
-                const bool nativeLanguageIndicator = nextLanguageText &&
-                    IsImeStatusText(value);
+                // The taskbar's IME indicator is a tiny text glyph. Some
+                // Windows builds expose it outside a TextIconContent-named
+                // ancestor, so use the exact three supported glyphs plus a
+                // strict taskbar-sized TextBlock bound. WeChat remains excluded
+                // by nextWeChat before reaching this point.
+                const double glyphWidth = framework.ActualWidth();
+                const double glyphHeight = framework.ActualHeight();
+                const bool compactImeGlyph = glyphWidth > 0.0 && glyphWidth <= 64.0 &&
+                    glyphHeight > 0.0 && glyphHeight <= 64.0;
+                const bool nativeLanguageIndicator =
+                    IsImeStatusText(value) && compactImeGlyph;
                 const bool earTrumpetText = nextEarTrumpet;
                 if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
@@ -831,7 +848,12 @@ void ApplyNativeTrayElementsRecursive(
                             ? L"Native volume glyph foreground updated/restored."
                             : L"Native network glyph foreground updated/restored.");
                     } else if (nativeLanguageIndicator) {
-                        Log(L"Native language indicator text foreground updated/restored.");
+                        std::wstringstream imeLine;
+                        imeLine << L"Native IME glyph '" << value
+                                << L"' foreground updated/restored; size="
+                                << glyphWidth << L"x" << glyphHeight
+                                << L" languageAncestor=" << (nextLanguageText ? L"yes" : L"no");
+                        Log(imeLine.str());
                     } else {
                         Log(L"EarTrumpet foreground-capable text descendant updated/restored.");
                     }
