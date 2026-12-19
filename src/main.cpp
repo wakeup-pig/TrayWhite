@@ -111,9 +111,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_COMMAND) {
         switch (LOWORD(wp)) {
-        case kCmdAuto: g_mode = Mode::Auto; break;
-        case kCmdBlack: g_mode = Mode::Black; break;
-        case kCmdWhite: g_mode = Mode::White; break;
+        case kCmdAuto: g_mode = Mode::Auto; traywhite::TaskbarInspector::SetMode(traywhite::DisplayMode::Auto); break;
+        case kCmdBlack: g_mode = Mode::Black; traywhite::TaskbarInspector::SetMode(traywhite::DisplayMode::ForceBlack); break;
+        case kCmdWhite: g_mode = Mode::White; traywhite::TaskbarInspector::SetMode(traywhite::DisplayMode::ForceWhite); break;
         case kCmdStartup:
             if (!SetStartup(!g_startup))
                 traywhite::Logger::Write("ERROR", L"Could not change startup registration.");
