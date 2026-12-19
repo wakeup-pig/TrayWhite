@@ -1163,6 +1163,9 @@ void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element) {
     const auto token = element.LayoutUpdated(
         [weak, lastTick](const winrt::Windows::Foundation::IInspectable&,
                          const winrt::Windows::Foundation::IInspectable&) {
+            // Once TrayWhite has restored the original taskbar colors, do not
+            // keep walking EarTrumpet's visual tree after the app has exited.
+            if (g_nativeTrayMode == 0) return;
             const ULONGLONG now = GetTickCount64();
             if (now - *lastTick < 120) return;
             *lastTick = now;
@@ -1376,6 +1379,21 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     int code, WPARAM wParam, LPARAM lParam) {
+    // XAML controls retain delegates registered by this DLL (Foreground,
+    // ImageOpened and LayoutUpdated). Unhooking alone does not unregister those
+    // delegates. Keep one module reference in Explorer so their targets can
+    // never become dangling function pointers when TrayWhite exits.
+    // The reference is intentionally released by Windows when Explorer exits.
+    static volatile LONG modulePinned = 0;
+    if (InterlockedCompareExchange(&modulePinned, 1, 0) == 0) {
+        HMODULE pinnedModule = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&TrayWhiteExplorerHook),
+                &pinnedModule)) {
+            InterlockedExchange(&modulePinned, 0);
+        }
+    }
     if (code >= 0 && lParam) {
         const auto* call = reinterpret_cast<const CWPSTRUCT*>(lParam);
         static const UINT probeMessage = RegisterWindowMessageW(kProbeMessageName);
