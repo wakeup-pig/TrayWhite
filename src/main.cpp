@@ -3,10 +3,13 @@
 #include <string>
 #include "traywhite/diagnostics/logger.h"
 #include "traywhite/diagnostics/taskbar_inspector.h"
+#include "traywhite/diagnostics/overlay_renderer.h"
+#include <vector>
 
 namespace {
 constexpr wchar_t kClassName[] = L"TrayWhite.V3.Window";
 constexpr UINT kTrayCallback = WM_APP + 10;
+constexpr UINT_PTR kOverlayRefreshTimer = 1;
 constexpr UINT kCmdAuto = 1001, kCmdBlack = 1002, kCmdWhite = 1003;
 constexpr UINT kCmdStartup = 1004, kCmdExit = 1099;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -80,7 +83,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!hadValue) g_startup = SetStartup(true);
         }
         traywhite::Logger::Write("INFO", L"TrayWhite started. Startup registration initialized.");
-        traywhite::TaskbarInspector::Start();
+        SetTimer(hwnd, kOverlayRefreshTimer, 100, nullptr);
+        traywhite::TaskbarInspector::Start(hwnd);
+        return 0;
+    }
+    if (msg == traywhite::kTrayWhiteTargetsMessage) {
+        auto* targets = reinterpret_cast<std::vector<traywhite::OverlayTarget>*>(lp);
+        if (targets) {
+            traywhite::OverlayRenderer::Update(*targets);
+            delete targets;
+        }
+        return 0;
+    }
+    if (msg == traywhite::kTrayWhiteColorsMessage) {
+        traywhite::OverlayRenderer::SetSurfaceColors(
+            static_cast<traywhite::IconColor>(wp),
+            static_cast<traywhite::IconColor>(lp));
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kOverlayRefreshTimer) {
+        traywhite::OverlayRenderer::Refresh();
         return 0;
     }
     if (msg == kTrayCallback) {
@@ -101,7 +123,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_DESTROY) {
+        KillTimer(hwnd, kOverlayRefreshTimer);
         traywhite::TaskbarInspector::Stop();
+        traywhite::OverlayRenderer::Clear();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         if (g_nid.hIcon) DestroyIcon(g_nid.hIcon);
         traywhite::Logger::Write("INFO", L"TrayWhite stopped.");
