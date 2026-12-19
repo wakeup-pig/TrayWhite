@@ -300,7 +300,7 @@ void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
 
 bool Render(Entry& entry) {
     if (!IsWindow(entry.target.parent) || !IsWindow(entry.hwnd)) return false;
-    if (!IsWindowVisible(entry.target.parent)) { ShowWindow(entry.hwnd, SW_HIDE); return false; }
+    if (!IsWindowVisible(entry.target.parent)) return false;
     RECT rect = entry.target.screenRect;
     if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
     const int width = rect.right - rect.left;
