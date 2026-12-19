@@ -1,0 +1,316 @@
+#include "traywhite/diagnostics/overlay_renderer.h"
+
+#include <windows.h>
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <vector>
+
+namespace traywhite {
+namespace {
+constexpr wchar_t kOverlayClass[] = L"TrayWhite.TaskbarOverlay";
+struct Entry {
+    HWND hwnd{};
+    OverlayTarget target{};
+};
+
+std::vector<Entry> g_entries;
+bool g_classRegistered = false;
+
+LRESULT CALLBACK OverlayProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+bool RegisterOverlayClass() {
+    if (g_classRegistered) return true;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = OverlayProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = kOverlayClass;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    g_classRegistered = true;
+    return true;
+}
+
+COLORREF SamplePixel(HDC screen, int x, int y, bool& valid) {
+    const COLORREF c = GetPixel(screen, x, y);
+    valid = c != CLR_INVALID;
+    return c;
+}
+
+COLORREF Mix(COLORREF a, COLORREF b, double t) {
+    const auto channel = [t](BYTE x, BYTE y) {
+        return static_cast<BYTE>(std::clamp((1.0 - t) * x + t * y, 0.0, 255.0));
+    };
+    return RGB(channel(GetRValue(a), GetRValue(b)),
+               channel(GetGValue(a), GetGValue(b)),
+               channel(GetBValue(a), GetBValue(b)));
+}
+
+bool ReadBackgroundCorners(const RECT& r, COLORREF (&corners)[4]) {
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    const int x0 = r.left - 2, x1 = r.right + 1;
+    const int y0 = r.top - 2, y1 = r.bottom + 1;
+    const POINT p[4] = {{x0,y0},{x1,y0},{x0,y1},{x1,y1}};
+    unsigned count = 0;
+    COLORREF average = RGB(0,0,0);
+    for (int i = 0; i < 4; ++i) {
+        bool valid = false;
+        corners[i] = SamplePixel(screen, p[i].x, p[i].y, valid);
+        if (valid) {
+            average = RGB(GetRValue(average) + GetRValue(corners[i]) / 4,
+                          GetGValue(average) + GetGValue(corners[i]) / 4,
+                          GetBValue(average) + GetBValue(corners[i]) / 4);
+            ++count;
+        }
+    }
+    ReleaseDC(nullptr, screen);
+    if (count < 2) return false;
+    for (auto& c : corners) if (c == CLR_INVALID) c = average;
+    return true;
+}
+
+void PutPixel(BYTE* bits, int width, int x, int y, COLORREF color) {
+    BYTE* p = bits + (static_cast<size_t>(y) * width + x) * 4;
+    p[0] = GetBValue(color);
+    p[1] = GetGValue(color);
+    p[2] = GetRValue(color);
+    p[3] = 255;
+}
+
+void FillInterpolated(BYTE* bits, int width, int height, const COLORREF (&c)[4]) {
+    for (int y = 0; y < height; ++y) {
+        const double fy = height > 1 ? static_cast<double>(y) / (height - 1) : 0.0;
+        const COLORREF left = Mix(c[0], c[2], fy);
+        const COLORREF right = Mix(c[1], c[3], fy);
+        for (int x = 0; x < width; ++x) {
+            const double fx = width > 1 ? static_cast<double>(x) / (width - 1) : 0.0;
+            PutPixel(bits, width, x, y, Mix(left, right, fx));
+        }
+    }
+}
+
+COLORREF Foreground(IconColor color) {
+    return color == IconColor::White ? RGB(255,255,255) : RGB(0,0,0);
+}
+
+void DrawTextCentered(HDC dc, const wchar_t* text, RECT r, COLORREF color, int height, bool bold = false) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    HFONT font = CreateFontW(height, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HGDIOBJ old = SelectObject(dc, font);
+    DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
+
+void DrawClock(HDC dc, int width, int height, COLORREF color) {
+    wchar_t timeText[64]{}, dateText[64]{};
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, nullptr, timeText, ARRAYSIZE(timeText));
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, dateText, ARRAYSIZE(dateText), nullptr);
+    RECT top{0, 1, width, height / 2 + 1};
+    RECT bottom{0, height / 2 - 1, width, height};
+    DrawTextCentered(dc, timeText, top, color, std::max(10, height / 4), true);
+    DrawTextCentered(dc, dateText, bottom, color, std::max(9, height / 5), false);
+}
+
+void DrawWifi(HDC dc, int width, int height, COLORREF color) {
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, width / 14), color);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    const int cx = width / 2, cy = height * 3 / 4;
+    const int radius = std::min(width, height) * 2 / 5;
+    for (int band = 0; band < 3; ++band) {
+        const int r = radius - band * std::max(3, radius / 3);
+        if (r < 3) continue;
+        POINT points[17]{};
+        for (int i = 0; i <= 16; ++i) {
+            const double angle = (200.0 + i * 140.0 / 16.0) * 3.141592653589793 / 180.0;
+            points[i] = {cx + static_cast<int>(std::cos(angle) * r),
+                         cy + static_cast<int>(std::sin(angle) * r)};
+        }
+        Polyline(dc, points, 17);
+    }
+    HBRUSH dot = CreateSolidBrush(color);
+    SelectObject(dc, dot);
+    Ellipse(dc, cx - 2, cy - 2, cx + 3, cy + 3);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(dot);
+    DeleteObject(pen);
+}
+
+void DrawVolume(HDC dc, int width, int height, COLORREF color) {
+    const int unit = std::max(1, std::min(width, height) / 12);
+    POINT speaker[] = {
+        {width/8, height*2/5}, {width*2/5, height*2/5},
+        {width*3/4, height/5}, {width*3/4, height*4/5},
+        {width*2/5, height*3/5}, {width/8, height*3/5}
+    };
+    HBRUSH brush = CreateSolidBrush(color);
+    HPEN pen = CreatePen(PS_SOLID, unit, color);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    Polygon(dc, speaker, ARRAYSIZE(speaker));
+    SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Arc(dc, width/2, height/4, width*5/4, height*3/4, width, height/4, width, height*3/4);
+    Arc(dc, width/2, height/8, width*3/2, height*7/8, width*5/4, height/8, width*5/4, height*7/8);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+void DrawChevron(HDC dc, int width, int height, COLORREF color) {
+    HPEN pen = CreatePen(PS_SOLID, std::max(2, width / 8), color);
+    HGDIOBJ old = SelectObject(dc, pen);
+    POINT points[] = {{width/5,height/3},{width/2,height*2/3},{width*4/5,height/3}};
+    Polyline(dc, points, ARRAYSIZE(points));
+    SelectObject(dc, old);
+    DeleteObject(pen);
+}
+
+void DrawWeChat(HDC dc, int width, int height, COLORREF outer) {
+    const int diameter = std::min(width, height) * 4 / 5;
+    const int left = (width - diameter) / 2, top = (height - diameter) / 2;
+    HBRUSH outerBrush = CreateSolidBrush(outer);
+    HPEN outerPen = CreatePen(PS_SOLID, 1, outer);
+    HGDIOBJ oldBrush = SelectObject(dc, outerBrush);
+    HGDIOBJ oldPen = SelectObject(dc, outerPen);
+    Ellipse(dc, left, top, left + diameter, top + diameter);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(outerBrush);
+    DeleteObject(outerPen);
+    const COLORREF inner = outer == RGB(255,255,255) ? RGB(0,0,0) : RGB(255,255,255);
+    RECT text{left + diameter/5, top + diameter/5, left + diameter*4/5, top + diameter*4/5};
+    DrawTextCentered(dc, L"文", text, inner, std::max(8, diameter/2), true);
+}
+
+void DrawGlyph(HDC dc, const OverlayTarget& target, int width, int height) {
+    const COLORREF fg = Foreground(target.color);
+    switch (target.kind) {
+    case OverlayKind::ClockDate: DrawClock(dc, width, height, fg); break;
+    case OverlayKind::Wifi: DrawWifi(dc, width, height, fg); break;
+    case OverlayKind::Volume:
+    case OverlayKind::EarTrumpet: DrawVolume(dc, width, height, fg); break;
+    case OverlayKind::ChineseIme:
+        DrawTextCentered(dc, L"中", RECT{0,0,width,height}, fg, std::max(10, height*2/3), true);
+        break;
+    case OverlayKind::WeChatIme: DrawWeChat(dc, width, height, fg); break;
+    case OverlayKind::OverflowChevron: DrawChevron(dc, width, height, fg); break;
+    }
+}
+
+bool Render(Entry& entry) {
+    if (!IsWindow(entry.target.parent) || !IsWindow(entry.hwnd)) return false;
+    RECT rect = entry.target.screenRect;
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    if (width < 8 || height < 8 || width > 180 || height > 80) return false;
+
+    COLORREF corners[4]{};
+    if (!ReadBackgroundCorners(rect, corners)) return false;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!memory || !bitmap || !bits) {
+        if (bitmap) DeleteObject(bitmap);
+        if (memory) DeleteDC(memory);
+        if (screen) ReleaseDC(nullptr, screen);
+        return false;
+    }
+    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+    FillInterpolated(static_cast<BYTE*>(bits), width, height, corners);
+    DrawGlyph(memory, entry.target, width, height);
+
+    POINT destination{rect.left, rect.top};
+    SIZE size{width, height};
+    POINT source{0,0};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    const BOOL updated = UpdateLayeredWindow(entry.hwnd, screen, &destination, &size,
+                                             memory, &source, 0, &blend, ULW_ALPHA);
+    SelectObject(memory, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    if (!updated) return false;
+
+    POINT client[2] = {{rect.left, rect.top}, {rect.right, rect.bottom}};
+    MapWindowPoints(nullptr, entry.target.parent, client, 2);
+    SetWindowPos(entry.hwnd, HWND_TOP, client[0].x, client[0].y,
+                 client[1].x - client[0].x, client[1].y - client[0].y,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return true;
+}
+
+bool SameKey(const Entry& entry, const OverlayTarget& target) {
+    return entry.target.parent == target.parent && entry.target.kind == target.kind;
+}
+
+} // namespace
+
+void OverlayRenderer::Update(const std::vector<OverlayTarget>& targets) noexcept {
+    try {
+        if (!RegisterOverlayClass()) return;
+        std::vector<bool> used(g_entries.size(), false);
+        for (const auto& target : targets) {
+            if (!IsWindow(target.parent)) continue;
+            auto it = std::find_if(g_entries.begin(), g_entries.end(), [&](const Entry& e) {
+                return SameKey(e, target);
+            });
+            if (it == g_entries.end()) {
+                Entry entry{};
+                entry.target = target;
+                entry.hwnd = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    kOverlayClass, L"", WS_CHILD | WS_VISIBLE,
+                    0, 0, 1, 1, target.parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+                if (!entry.hwnd) continue;
+                g_entries.push_back(entry);
+                used.push_back(true);
+                Render(g_entries.back());
+            } else {
+                const size_t index = static_cast<size_t>(it - g_entries.begin());
+                used[index] = true;
+                it->target = target;
+                Render(*it);
+            }
+        }
+        for (size_t i = g_entries.size(); i-- > 0;) {
+            if (i < used.size() && used[i]) continue;
+            if (g_entries[i].hwnd) DestroyWindow(g_entries[i].hwnd);
+            g_entries.erase(g_entries.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    } catch (...) {}
+}
+
+void OverlayRenderer::Clear() noexcept {
+    for (auto& entry : g_entries) if (entry.hwnd) DestroyWindow(entry.hwnd);
+    g_entries.clear();
+}
+}
