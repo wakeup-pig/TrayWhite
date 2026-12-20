@@ -857,7 +857,8 @@ bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
     const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ColorCommand.v2");
     DWORD_PTR messageResult = 0;
     const BOOL sent = probeMessage && SendMessageTimeoutW(
-        taskbar, probeMessage, static_cast<WPARAM>(colorMode), 0,
+        taskbar, probeMessage, static_cast<WPARAM>(colorMode),
+        static_cast<LPARAM>(GetCurrentProcessId()),
         SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &messageResult);
     if (!sent) {
         const DWORD error = GetLastError();
@@ -906,34 +907,50 @@ void ReleaseExplorerHooks() {
     if (!g_explorerHooks.empty()) {
         const UINT cleanupMessage = RegisterWindowMessageW(
             L"TrayWhite.ExplorerAdapter.Cleanup.v1");
-        auto requestCleanup = [cleanupMessage](HWND taskbar) {
+        auto requestRestoreAndCleanup = [cleanupMessage](HWND taskbar) {
             if (!cleanupMessage || !taskbar) return;
             wchar_t eventName[160]{};
             swprintf_s(eventName, L"Local\\TrayWhite.CleanupAck.%lu.%p",
                 GetCurrentProcessId(), taskbar);
             HANDLE acknowledgement = CreateEventW(nullptr, TRUE, FALSE, eventName);
             if (!acknowledgement) {
-                Log(L"WARNING: could not create Explorer cleanup acknowledgement event.");
+                Log(L"WARNING: could not create Explorer restore acknowledgement event.");
                 return;
             }
+            const UINT restoreMessage = RegisterWindowMessageW(
+                L"TrayWhite.ExplorerAdapter.ColorCommand.v2");
             DWORD_PTR result = 0;
-            const BOOL sent = SendMessageTimeoutW(
-                taskbar, cleanupMessage, static_cast<WPARAM>(GetCurrentProcessId()), 0,
+            BOOL sent = restoreMessage && SendMessageTimeoutW(
+                taskbar, restoreMessage, 0, static_cast<LPARAM>(GetCurrentProcessId()),
                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 2500, &result);
-            const DWORD ackWait = sent
+            DWORD ackWait = sent
                 ? WaitForSingleObject(acknowledgement, 2500)
                 : WAIT_FAILED;
             if (ackWait == WAIT_OBJECT_0) {
-                Log(L"Explorer adapter confirmed that XAML restore and callback cleanup completed.");
+                Log(L"Explorer adapter confirmed native taskbar colors were restored before shutdown.");
             } else {
-                Log(L"WARNING: Explorer did not confirm adapter cleanup; SendMessage delivery alone is not treated as success.");
+                Log(L"WARNING: standalone taskbar restore was not confirmed; attempting full adapter cleanup anyway.");
+            }
+
+            ResetEvent(acknowledgement);
+            result = 0;
+            sent = SendMessageTimeoutW(
+                taskbar, cleanupMessage, static_cast<WPARAM>(GetCurrentProcessId()), 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 2500, &result);
+            ackWait = sent
+                ? WaitForSingleObject(acknowledgement, 2500)
+                : WAIT_FAILED;
+            if (ackWait == WAIT_OBJECT_0) {
+                Log(L"Explorer adapter confirmed callback removal and overlay cleanup.");
+            } else {
+                Log(L"WARNING: Explorer did not confirm adapter cleanup; the independent restore command was attempted first.");
             }
             CloseHandle(acknowledgement);
         };
-        requestCleanup(FindWindowW(L"Shell_TrayWnd", nullptr));
+        requestRestoreAndCleanup(FindWindowW(L"Shell_TrayWnd", nullptr));
         HWND after = nullptr;
         while ((after = FindWindowExW(nullptr, after, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr)
-            requestCleanup(after);
+            requestRestoreAndCleanup(after);
     }
     for (auto& state : g_explorerHooks) {
         if (state.hook) UnhookWindowsHookEx(state.hook);
