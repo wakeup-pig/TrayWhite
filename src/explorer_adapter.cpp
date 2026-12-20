@@ -960,7 +960,7 @@ bool StartBadgeCrossfade(const std::shared_ptr<TintedIconState>& state,
     auto host = state->host.get();
     if (!overlay || !host || !oldSource) return false;
     RemoveFadeOverlay(state);
-    Image fade{ nullptr };
+    Image fade;
     try {
         fade.Name(L"TrayWhiteImageTintFade");
         ConfigureOverlayLike(fade, overlay);
@@ -1097,12 +1097,12 @@ winrt::fire_and_forget RenderTintedIconAsync(
         // is made renderable underneath, so a refresh never blanks the icon.
         const bool wasShown = state->whiteShown && state->readyMode == targetMode;
         auto oldOverlay = state->overlay.get();
-        // A badge that is already showing the opposite colour rendition keeps
-        // the original hidden while the new bitmap renders, so the old badge
-        // stays on screen until the crossfade takes over.
+        // A badge that is already showing the opposite colour rendition is
+        // crossfaded from its old bitmap; the original must be renderable
+        // underneath (RenderAsync ignores an Opacity 0 source).
         const bool badgeSwitching = state->kind == TintKind::LanguageBadge && state->whiteShown &&
             state->everShown && state->readyMode != targetMode && oldOverlay && oldOverlay.Source();
-        if (!badgeSwitching) RestoreIconOpacity(state);
+        RestoreIconOpacity(state);
 
         RenderTargetBitmap rendered;
         co_await rendered.RenderAsync(image, width, height);
@@ -1709,7 +1709,26 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
         ScanTrayImages(tray, 0, false, false, false, false, false, mode);
         SweepTintedIcons();
     } else {
-        g_textBrush = SolidColorBrush{ nullptr };
+        g_textBrush = nullptr;
+        // Explorer keeps running after TrayWhite exits. Drop every XAML/WinRT
+        // reference here, on Explorer's UI thread, instead of letting static
+        // destructors release them from DllMain while the DLL is unloaded.
+        for (auto& saved : g_savedForegrounds) {
+            if (auto element = saved.element.get()) {
+                try { element.Foreground(saved.original); } catch (...) {}
+            }
+        }
+        g_savedForegrounds.clear();
+        g_lastTraySummary.clear();
+        if (g_animTimer) {
+            try { g_animTimer.Stop(); } catch (...) {}
+            try { g_animTimer.Tick(g_animTimerToken); } catch (...) {}
+            g_animTimer = nullptr;
+        }
+        g_animTimerRunning = false;
+        g_animTimerToken = {};
+        g_trayRoot = winrt::weak_ref<UIElement>{};
+        g_tintedIcons.clear();
     }
     std::wstringstream summary;
     summary << L"Native tray targets processed/restored: " << changed
