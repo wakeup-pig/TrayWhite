@@ -908,13 +908,27 @@ void ReleaseExplorerHooks() {
             L"TrayWhite.ExplorerAdapter.Cleanup.v1");
         auto requestCleanup = [cleanupMessage](HWND taskbar) {
             if (!cleanupMessage || !taskbar) return;
+            wchar_t eventName[160]{};
+            swprintf_s(eventName, L"Local\\TrayWhite.CleanupAck.%lu.%p",
+                GetCurrentProcessId(), taskbar);
+            HANDLE acknowledgement = CreateEventW(nullptr, TRUE, FALSE, eventName);
+            if (!acknowledgement) {
+                Log(L"WARNING: could not create Explorer cleanup acknowledgement event.");
+                return;
+            }
             DWORD_PTR result = 0;
             const BOOL sent = SendMessageTimeoutW(
-                taskbar, cleanupMessage, 0, 0,
+                taskbar, cleanupMessage, static_cast<WPARAM>(GetCurrentProcessId()), 0,
                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 2500, &result);
-            Log(sent
-                ? L"Explorer adapter cleanup acknowledged before unhook."
-                : L"WARNING: Explorer adapter cleanup did not acknowledge before unhook.");
+            const DWORD ackWait = sent
+                ? WaitForSingleObject(acknowledgement, 2500)
+                : WAIT_FAILED;
+            if (ackWait == WAIT_OBJECT_0) {
+                Log(L"Explorer adapter confirmed that XAML restore and callback cleanup completed.");
+            } else {
+                Log(L"WARNING: Explorer did not confirm adapter cleanup; SendMessage delivery alone is not treated as success.");
+            }
+            CloseHandle(acknowledgement);
         };
         requestCleanup(FindWindowW(L"Shell_TrayWnd", nullptr));
         HWND after = nullptr;
