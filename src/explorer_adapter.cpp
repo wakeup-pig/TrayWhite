@@ -60,15 +60,23 @@ constexpr wchar_t kLogFileName[] = L"traywhite.log";
 
 int g_nativeTrayMode = 2;  // 0 = restore, 1 = white, 2 = black
 int g_lastVisualMode = 0;  // mode whose colour is currently displayed
-constexpr ULONGLONG kFadeDurationMs = 260;
+constexpr double kFadeDurationMs = 200.0;
 
 double Clamp01(double value) {
     return value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
 }
 
-double EaseInOutCubic(double t) {
+double NowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Quick take-off, gentle landing: the new colour is clearly there at once,
+// then settles softly instead of jumping.
+double EaseOutCubic(double t) {
     t = Clamp01(t);
-    return t < 0.5 ? 4.0 * t * t * t : 1.0 - std::pow(-2.0 * t + 2.0, 3.0) / 2.0;
+    const double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
 }
 
 struct SavedForeground {
@@ -80,7 +88,7 @@ SolidColorBrush g_textBrush{ nullptr };
 double g_textVisual = 0.0;  // 0 = black, 1 = white (animated for every text icon)
 double g_textFrom = 0.0;
 double g_textTo = 0.0;
-ULONGLONG g_textFadeStart = 0;
+double g_textFadeStart = 0.0;
 bool g_textFadeActive = false;
 
 void UpdateTextBrushColor() {
@@ -659,7 +667,7 @@ struct TintedIconState {
     FadeKind fadeKind = FadeKind::None;
     double fadeFrom = 0.0;
     double fadeTo = 0.0;
-    ULONGLONG fadeStart = 0;
+    double fadeStart = 0.0;
 };
 
 std::wstring g_lastTraySummary;
@@ -774,7 +782,7 @@ void EnsureAnimTimer() {
     try {
         if (!g_animTimer) {
             g_animTimer = DispatcherTimer();
-            g_animTimer.Interval(winrt::Windows::Foundation::TimeSpan(std::chrono::milliseconds(15)));
+            g_animTimer.Interval(winrt::Windows::Foundation::TimeSpan(std::chrono::milliseconds(12)));
             g_animTimerToken = g_animTimer.Tick([](const IInspectable&, const IInspectable&) {
                 OnAnimationTick();
             });
@@ -984,7 +992,7 @@ void StartSilhouetteFade(const std::shared_ptr<TintedIconState>& state, double t
     state->fadeKind = FadeKind::Silhouette;
     state->fadeFrom = state->visualWhite;
     state->fadeTo = target;
-    state->fadeStart = GetTickCount64();
+    state->fadeStart = NowMs();
     state->fadeActive = std::abs(target - state->visualWhite) > 0.001;
     if (!state->fadeActive) {
         ApplySilhouetteFrame(state, target);
@@ -1043,13 +1051,12 @@ void FinishBadgeFade(const std::shared_ptr<TintedIconState>& state) {
 // element (via the shared brush), silhouette overlay and badge crossfade.
 void OnAnimationTick() {
     try {
-        const ULONGLONG now = GetTickCount64();
+        const double now = NowMs();
         bool any = false;
 
         if (g_textFadeActive) {
-            const double p = Clamp01(static_cast<double>(now - g_textFadeStart) /
-                                     static_cast<double>(kFadeDurationMs));
-            g_textVisual = g_textFrom + (g_textTo - g_textFrom) * EaseInOutCubic(p);
+            const double p = Clamp01((now - g_textFadeStart) / kFadeDurationMs);
+            g_textVisual = g_textFrom + (g_textTo - g_textFrom) * EaseOutCubic(p);
             if (p >= 1.0) {
                 g_textVisual = g_textTo;
                 g_textFadeActive = false;
@@ -1061,9 +1068,8 @@ void OnAnimationTick() {
         std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
         for (const auto& state : snapshot) {
             if (!state->fadeActive) continue;
-            const double p = Clamp01(static_cast<double>(now - state->fadeStart) /
-                                     static_cast<double>(kFadeDurationMs));
-            const double eased = EaseInOutCubic(p);
+            const double p = Clamp01((now - state->fadeStart) / kFadeDurationMs);
+            const double eased = EaseOutCubic(p);
             if (state->fadeKind == FadeKind::Silhouette) {
                 const double w = state->fadeFrom + (state->fadeTo - state->fadeFrom) * eased;
                 ApplySilhouetteFrame(state, w);
@@ -1212,7 +1218,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
             if (state->kind == TintKind::LanguageBadge) {
                 if (!state->fadeActive) overlay.Opacity(state->originalOpacityValue);
                 image.Opacity(0.0);
-            } else {
+            } else if (!state->fadeActive) {
                 state->visualWhite = 1.0;
                 ApplySilhouetteFrame(state, 1.0);
             }
@@ -1276,7 +1282,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
                 state->fadeKind = FadeKind::BadgeCrossfade;
                 state->fadeFrom = 0.0;
                 state->fadeTo = 1.0;
-                state->fadeStart = GetTickCount64();
+                state->fadeStart = NowMs();
                 state->fadeActive = true;
                 EnsureAnimTimer();
             } else {
@@ -1316,8 +1322,10 @@ winrt::fire_and_forget RenderTintedIconAsync(
             state->lastWidth = pixelWidth;
             state->lastHeight = pixelHeight;
             state->lastCovered = static_cast<int>(covered);
-            state->visualWhite = 1.0;
-            ApplySilhouetteFrame(state, 1.0);
+            if (!state->fadeActive) {
+                state->visualWhite = 1.0;
+                ApplySilhouetteFrame(state, 1.0);
+            }
         } else {
             // First time this icon is tinted: show it straight away.
             overlay.Source(tinted);
@@ -1410,7 +1418,7 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
             if (state->fadeKind == FadeKind::Silhouette && state->fadeTo > 0.5) {
                 state->fadeFrom = state->visualWhite;
                 state->fadeTo = 0.0;
-                state->fadeStart = GetTickCount64();
+                state->fadeStart = NowMs();
                 state->whiteShown = true;
                 state->readyMode = 1;
             }
@@ -1432,7 +1440,7 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
             // Flip an in-flight fade-out back towards white.
             state->fadeFrom = state->visualWhite;
             state->fadeTo = 1.0;
-            state->fadeStart = GetTickCount64();
+            state->fadeStart = NowMs();
             state->whiteShown = true;
             state->readyMode = 1;
             EnsureAnimTimer();
@@ -1686,7 +1694,7 @@ UIElement FindSystemTrayFrame(const UIElement& element, int depth) {
 }
 
 void ApplyNativeTrayElements(const UIElement& root, int mode) {
-    const ULONGLONG now = GetTickCount64();
+    const double now = NowMs();
     if (mode == 0) {
         StopAnimTimer();
         g_textFadeActive = false;
@@ -1728,6 +1736,30 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
                     }
                     if (state->visualWhite <= 0.001) state->visualWhite = 1.0;
                     StartSilhouetteFade(state, 0.0);
+                }
+            } else if (mode == 1) {
+                // Returning to the dark background: bring the white silhouette
+                // overlays back right away with the same eased fade, using
+                // their retained bitmap while Explorer's fresh render catches
+                // up, so every icon starts moving on the same frame.
+                for (const auto& state : g_tintedIcons) {
+                    if (state->kind != TintKind::Silhouette) continue;
+                    auto overlay = state->overlay.get();
+                    if (!state->everShown || !overlay || !overlay.Source()) continue;
+                    if (state->fadeActive) {
+                        if (state->fadeKind == FadeKind::Silhouette && state->fadeTo < 0.5) {
+                            state->fadeFrom = state->visualWhite;
+                            state->fadeTo = 1.0;
+                            state->fadeStart = now;
+                            state->whiteShown = true;
+                            state->readyMode = 1;
+                        }
+                        continue;
+                    }
+                    if (state->whiteShown && state->visualWhite >= 0.999) continue;
+                    state->whiteShown = true;
+                    state->readyMode = 1;
+                    StartSilhouetteFade(state, 1.0);
                 }
             }
             g_lastVisualMode = mode;

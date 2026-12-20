@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -25,16 +26,20 @@ constexpr wchar_t kShowTrayIconMessageName[] = L"TrayWhite.ShowTrayIcon.v1";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
 constexpr WPARAM kWhiteRefreshFlag = 0x100;
-// The sample timer runs every 50 ms, but the Explorer side is only contacted
-// when the decision changes or on this slow heartbeat (to pick up tray icons
-// that appeared or were rebuilt since the last pass).
+// The sample timer runs every 16 ms (one display frame) so a background change
+// is noticed immediately and the own tray icon can fade at frame rate. The
+// Explorer side is only contacted when the decision changes or on this slow
+// heartbeat (to pick up tray icons that appeared or were rebuilt since the
+// last pass).
+constexpr UINT kTimerMs = 16;
 constexpr ULONGLONG kRefreshIntervalMs = 3000;
 // While icons are tinted, re-render the tracked tray glyphs a few times a
 // second so in-place glyph changes (input method 中/英/A, disabled × icon)
 // and rebuilt text elements are picked up promptly in both colour modes.
 constexpr ULONGLONG kIconRefreshMs = 250;
-// Colour transitions (white ↔ black) ease over this duration.
-constexpr ULONGLONG kColorFadeMs = 260;
+// Colour transitions (white ↔ black) are fast-out and settle softly: most of
+// the change happens in the first ~60 ms, the rest eases to rest by 200 ms.
+constexpr double kColorFadeMs = 200.0;
 
 enum class Mode { Auto, White, Black };
 Mode g_mode = Mode::Auto;
@@ -54,7 +59,7 @@ HICON g_adaptiveTrayIcon = nullptr;
 double g_iconWhite = 1.0;
 double g_iconFrom = 1.0;
 double g_iconTo = 1.0;
-ULONGLONG g_iconFadeStart = 0;
+double g_iconFadeStart = 0.0;
 bool g_iconFading = false;
 
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
@@ -217,8 +222,20 @@ void HideTrayIcon() {
     Log(L"Tray icon hidden; run the EXE again to show it.");
 }
 
+double NowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
 double Linear(double x) {
     return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+}
+
+// Quick take-off, gentle landing: clearly responds at once yet never snaps.
+double EaseOutCubic(double t) {
+    t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    const double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
 }
 
 // Median luminance of the pixels behind the tray region of the taskbar.
@@ -262,8 +279,9 @@ double SampleTaskbarLuma() {
 
 // Hysteresis with consecutive confirming samples: a single bright frame
 // cannot flip the tray colour, and noise near the threshold cannot chatter.
-// Three samples (150 ms at the 50 ms timer) must agree before switching;
-// together with the hysteresis band this keeps colour changes calm.
+// Three samples (about 32 ms at the 16 ms timer) must agree before switching
+// and the hysteresis band keeps colour changes calm, while the reaction
+// stays well under a tenth of a second.
 void UpdateAutoContrastMode(double luminance) {
     constexpr double kSwitchToBlack = 0.44;
     constexpr double kSwitchToWhite = 0.36;
@@ -503,18 +521,18 @@ void UpdateAdaptiveTrayIcon(Mode mode) {
     // Ease the own TW icon from the currently shown level to the new colour.
     g_iconFrom = g_iconWhite;
     g_iconTo = target;
-    g_iconFadeStart = GetTickCount64();
+    g_iconFadeStart = NowMs();
     g_iconFading = g_iconFrom != g_iconTo;
 }
 
-// Driven by the 50 ms timer: advances the own tray icon's colour fade in a
-// few eased steps (the icon is only 16 px, so this reads as a smooth fade).
+// Driven by the 16 ms timer: advances the own tray icon's colour fade at
+// frame rate with the same quick-out curve as the Explorer-side icons.
 void AdvanceAdaptiveTrayIcon() {
     if (!g_iconFading) return;
-    const ULONGLONG elapsed = GetTickCount64() - g_iconFadeStart;
-    double p = static_cast<double>(elapsed) / static_cast<double>(kColorFadeMs);
+    const double elapsed = NowMs() - g_iconFadeStart;
+    double p = elapsed / kColorFadeMs;
     p = p < 0.0 ? 0.0 : (p > 1.0 ? 1.0 : p);
-    const double eased = p < 0.5 ? 4.0 * p * p * p : 1.0 - std::pow(-2.0 * p + 2.0, 3.0) / 2.0;
+    const double eased = EaseOutCubic(p);
     double level = g_iconFrom + (g_iconTo - g_iconFrom) * eased;
     if (p >= 1.0) {
         level = g_iconTo;
@@ -610,7 +628,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
         g_trayIconHidden = ReadHiddenPreference();
         if (!g_trayIconHidden) AddTrayIcon();
-        SetTimer(hwnd, kTimer, 50, nullptr);
+        SetTimer(hwnd, kTimer, kTimerMs, nullptr);
         SetStartup(ReadStartupPreference());
         std::wstringstream startup;
         startup << L"Started. PID=" << GetCurrentProcessId()
