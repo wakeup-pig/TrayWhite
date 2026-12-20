@@ -253,25 +253,72 @@ double SampleTaskbarLuma() {
     const int height = rect.bottom - rect.top;
     if (width < 24 || height < 8) return -1.0;
 
-    HDC dc = GetDC(nullptr);
-    if (!dc) return -1.0;
     constexpr int xPercents[] = { 80, 82, 84, 86, 88, 90, 92, 94 };
     constexpr int yPercents[] = { 12, 24, 36, 48, 60, 72, 84 };
-    double values[sizeof(xPercents) / sizeof(xPercents[0]) *
-                  sizeof(yPercents) / sizeof(yPercents[0])]{};
+    const int x0 = rect.left + (width * 80) / 100;
+    const int x1 = rect.left + (width * 94) / 100;
+    const int y0 = rect.top + (height * 12) / 100;
+    const int y1 = rect.top + (height * 84) / 100;
+    const int boxWidth = x1 - x0 + 1;
+    const int boxHeight = y1 - y0 + 1;
+    if (boxWidth <= 0 || boxHeight <= 0) return -1.0;
+
+    // One BitBlt into a DIB instead of dozens of GetPixel calls on the
+    // screen DC: on some display drivers GetPixel costs several milliseconds
+    // each, which stalled the message loop (and every menu / mode command)
+    // for hundreds of milliseconds per sample.
+    HDC screen = GetDC(nullptr);
+    if (!screen) return -1.0;
+    HDC memory = CreateCompatibleDC(screen);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = boxWidth;
+    info.bmiHeader.biHeight = -boxHeight;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* pixels = nullptr;
+    HBITMAP bitmap = memory
+        ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0) : nullptr;
+    if (!memory || !bitmap || !pixels) {
+        if (bitmap) DeleteObject(bitmap);
+        if (memory) DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        return -1.0;
+    }
+    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+    const bool captured = BitBlt(memory, 0, 0, boxWidth, boxHeight, screen, x0, y0,
+        SRCCOPY | CAPTUREBLT) != FALSE;
+    SelectObject(memory, oldBitmap);
+
+    constexpr int kMaxSamples = static_cast<int>(sizeof(xPercents) / sizeof(xPercents[0]) *
+                                                 sizeof(yPercents) / sizeof(yPercents[0]));
+    double values[kMaxSamples]{};
     int count = 0;
-    for (int yp : yPercents) {
-        for (int xp : xPercents) {
-            const int x = rect.left + (width * xp) / 100;
-            const int y = rect.top + (height * yp) / 100;
-            const COLORREF pixel = GetPixel(dc, x, y);
-            if (pixel == CLR_INVALID) continue;
-            values[count++] = 0.2126 * Linear(GetRValue(pixel) / 255.0) +
-                              0.7152 * Linear(GetGValue(pixel) / 255.0) +
-                              0.0722 * Linear(GetBValue(pixel) / 255.0);
+    if (captured) {
+        // The DIB memory is only valid while its bitmap is selected/owned; read
+        // every sample before the bitmap is deleted below.
+        const auto* bgra = static_cast<const unsigned char*>(pixels);
+        for (int yp : yPercents) {
+            const int y = rect.top + (height * yp) / 100 - y0;
+            if (y < 0 || y >= boxHeight) continue;
+            for (int xp : xPercents) {
+                const int x = rect.left + (width * xp) / 100 - x0;
+                if (x < 0 || x >= boxWidth) continue;
+                const size_t offset = (static_cast<size_t>(y) * boxWidth + x) * 4;
+                const double blue = bgra[offset] / 255.0;
+                const double green = bgra[offset + 1] / 255.0;
+                const double red = bgra[offset + 2] / 255.0;
+                if (count < kMaxSamples) {
+                    values[count++] = 0.2126 * Linear(red) + 0.7152 * Linear(green) +
+                                      0.0722 * Linear(blue);
+                }
+            }
         }
     }
-    ReleaseDC(nullptr, dc);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
     if (count < 8) return -1.0;
     std::sort(values, values + count);
     return values[count / 2];
@@ -566,6 +613,15 @@ void ApplyModeIfNeeded() {
 
 void SetMode(Mode mode) {
     g_mode = mode;
+    if (mode == Mode::Auto) {
+        // Re-decide from the current pixels right away so choosing "auto"
+        // never waits for the next confirming samples.
+        const double luminance = SampleTaskbarLuma();
+        if (luminance >= 0.0) {
+            g_autoInitialized = false;
+            UpdateAutoContrastMode(luminance);
+        }
+    }
     Log(std::wstring(L"Mode set: ") + ModeName(mode));
     ApplyMode(EffectiveMode());
 }
@@ -638,9 +694,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER: {
-        const double luminance = SampleTaskbarLuma();
-        if (luminance >= 0.0) {
-            if (g_mode == Mode::Auto) UpdateAutoContrastMode(luminance);
+        if (g_mode == Mode::Auto) {
+            const double luminance = SampleTaskbarLuma();
+            if (luminance >= 0.0) UpdateAutoContrastMode(luminance);
         }
         ApplyModeIfNeeded();
         AdvanceAdaptiveTrayIcon();
