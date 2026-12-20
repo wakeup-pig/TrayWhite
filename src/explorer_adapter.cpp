@@ -1346,6 +1346,9 @@ void EnsureIconForegroundObserver(const IconElement& icon) {
 void RegisterEarTrumpetLayoutObserver(const FrameworkElement& element);
 void RegisterEarTrumpetWheelObserver(const FrameworkElement& element);
 void ScheduleEarTrumpetDelayedRefresh();
+void ApplyImeKnownWindowsLayout(
+    const FrameworkElement& framework, const std::wstring& className,
+    const std::wstring& name, bool inImeStack, int mode, int& changed);
 
 // This deliberately targets only native volume/network glyphs, the native
 // language text indicator, and the explicitly named EarTrumpet notification
