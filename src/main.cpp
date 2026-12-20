@@ -8,7 +8,6 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -28,7 +27,7 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
 constexpr WPARAM kWhiteRefreshFlag = 0x100;
 // The sample timer runs every 16 ms (one display frame) so a background change
-// is noticed immediately and the own tray icon can fade at frame rate. The
+// is noticed immediately. The
 // Explorer side is only contacted when the decision changes or on this slow
 // heartbeat (to pick up tray icons that appeared or were rebuilt since the
 // last pass).
@@ -38,10 +37,6 @@ constexpr ULONGLONG kRefreshIntervalMs = 3000;
 // second so in-place glyph changes (input method 中/英/A, disabled × icon)
 // and rebuilt text elements are picked up promptly in both colour modes.
 constexpr ULONGLONG kIconRefreshMs = 250;
-// Colour transitions (white ↔ black) are fast-out and settle softly: most of
-// the change happens in the first ~60 ms, the rest eases to rest by 200 ms.
-constexpr double kColorFadeMs = 200.0;
-
 enum class Mode { Auto, White, Black };
 Mode g_mode = Mode::Auto;
 Mode g_autoContrastMode = Mode::White;
@@ -55,13 +50,10 @@ UINT g_showTrayIconMessage = 0;
 bool g_trayIconHidden = false;
 bool g_trayIconAdded = false;
 NOTIFYICONDATAW g_nid{};
-HICON g_adaptiveTrayIcon = nullptr;
-// Own tray icon colour fade (0 = black glyph, 1 = white glyph).
-double g_iconWhite = 1.0;
-double g_iconFrom = 1.0;
-double g_iconTo = 1.0;
-double g_iconFadeStart = 0.0;
-bool g_iconFading = false;
+// The tray shows the app's own multicolour "duality split" tile: its pearl
+// and obsidian halves stay readable on both dark taskbars and the light
+// overflow flyout, unlike a single-colour glyph.
+HICON g_trayIcon = nullptr;
 
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
@@ -199,7 +191,7 @@ bool WriteHiddenPreference(bool hidden) {
 
 bool AddTrayIcon() {
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = g_trayIcon ? g_trayIcon : LoadIconW(nullptr, IDI_APPLICATION);
     lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
     g_trayIconAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
     return g_trayIconAdded;
@@ -223,20 +215,8 @@ void HideTrayIcon() {
     Log(L"Tray icon hidden; run the EXE again to show it.");
 }
 
-double NowMs() {
-    using namespace std::chrono;
-    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
-}
-
 double Linear(double x) {
     return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
-}
-
-// Quick take-off, gentle landing: clearly responds at once yet never snaps.
-double EaseOutCubic(double t) {
-    t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
-    const double inv = 1.0 - t;
-    return 1.0 - inv * inv * inv;
 }
 
 // Median luminance of the pixels behind the tray region of the taskbar.
@@ -478,146 +458,19 @@ void ReleaseExplorerHooks() {
     g_explorerHooks.clear();
 }
 
-// Single-colour version of the app mark (the "duality split" tile): a disc
-// cut by an S-seam, the left half solid and the right half an open ring.
-// Sampled 4x4 per pixel so the 32px icon stays crisp when the shell draws it
-// at 16, 20 or 24 px.
-unsigned char TrayGlyphCoverage(int x, int y) {
-    constexpr int kSize = 32;
-    constexpr int kSuperSamples = 4;
-    const double center = kSize * 0.5;
-    const double radius = kSize * 0.365;
-    const double halfRing = kSize * 0.108 * 0.5;
-    const double amplitude = kSize * 0.085;
-    int hits = 0;
-    for (int sy = 0; sy < kSuperSamples; ++sy) {
-        const double py = y + (sy + 0.5) / kSuperSamples;
-        const double seamX = center + amplitude * std::sin((py - center) / radius * 1.42);
-        for (int sx = 0; sx < kSuperSamples; ++sx) {
-            const double px = x + (sx + 0.5) / kSuperSamples;
-            const double dist = std::hypot(px - center, py - center);
-            const bool ring = std::abs(dist - radius) <= halfRing;
-            const bool fill = px <= seamX && dist <= radius;
-            if (ring || fill) ++hits;
-        }
+HICON LoadTrayIcon() {
+    const int width = GetSystemMetrics(SM_CXSMICON);
+    const int height = GetSystemMetrics(SM_CYSMICON);
+    HICON icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+        MAKEINTRESOURCEW(kAppIconResource), IMAGE_ICON, width, height, LR_DEFAULTCOLOR));
+    if (!icon) {
+        icon = static_cast<HICON>(LoadImageW(nullptr, IDI_APPLICATION, IMAGE_ICON,
+            width, height, LR_DEFAULTCOLOR));
     }
-    return static_cast<unsigned char>(
-        std::lround(255.0 * hits / (kSuperSamples * kSuperSamples)));
-}
-
-HICON CreateAdaptiveTrayIcon(double whiteLevel) {
-    constexpr int kSize = 32;
-    HDC screen = GetDC(nullptr);
-    if (!screen) return nullptr;
-    HDC memory = CreateCompatibleDC(screen);
-    if (!memory) { ReleaseDC(nullptr, screen); return nullptr; }
-
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = kSize;
-    info.bmiHeader.biHeight = -kSize;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* pixels = nullptr;
-    HBITMAP colorBitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    if (!colorBitmap || !pixels) {
-        if (colorBitmap) DeleteObject(colorBitmap);
-        DeleteDC(memory);
-        ReleaseDC(nullptr, screen);
-        return nullptr;
-    }
-    std::memset(pixels, 0, kSize * kSize * 4);
-
-    static unsigned char coverage[kSize * kSize];
-    static const bool coverageReady = [] {
-        for (int y = 0; y < kSize; ++y) {
-            for (int x = 0; x < kSize; ++x) {
-                coverage[y * kSize + x] = TrayGlyphCoverage(x, y);
-            }
-        }
-        return true;
-    }();
-    (void)coverageReady;
-
-    const double clamped = whiteLevel < 0.0 ? 0.0 : (whiteLevel > 1.0 ? 1.0 : whiteLevel);
-    const unsigned char level = static_cast<unsigned char>(std::lround(255.0 * clamped));
-    auto* bgra = static_cast<unsigned char*>(pixels);
-    for (int i = 0; i < kSize * kSize; ++i) {
-        bgra[i * 4 + 0] = level;
-        bgra[i * 4 + 1] = level;
-        bgra[i * 4 + 2] = level;
-        bgra[i * 4 + 3] = coverage[i];
-    }
-
-    HBITMAP maskBitmap = CreateBitmap(kSize, kSize, 1, 1, nullptr);
-    ICONINFO iconInfo{};
-    iconInfo.fIcon = TRUE;
-    iconInfo.hbmMask = maskBitmap;
-    iconInfo.hbmColor = colorBitmap;
-    HICON icon = (maskBitmap && colorBitmap) ? CreateIconIndirect(&iconInfo) : nullptr;
-    if (maskBitmap) DeleteObject(maskBitmap);
-    DeleteObject(colorBitmap);
-    DeleteDC(memory);
-    ReleaseDC(nullptr, screen);
     return icon;
 }
 
-void SwapAdaptiveTrayIcon(double whiteLevel) {
-    HICON next = CreateAdaptiveTrayIcon(whiteLevel);
-    if (!next) return;
-    HICON previous = g_adaptiveTrayIcon;
-    g_adaptiveTrayIcon = next;
-    g_iconWhite = whiteLevel < 0.0 ? 0.0 : (whiteLevel > 1.0 ? 1.0 : whiteLevel);
-    if (g_hwnd && g_trayIconAdded) {
-        g_nid.hIcon = next;
-        g_nid.uFlags = NIF_ICON;
-        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-    }
-    if (previous) DestroyIcon(previous);
-}
-
-void UpdateAdaptiveTrayIcon(Mode mode) {
-    const double target = mode == Mode::Black ? 0.0 : 1.0;
-    if (!g_adaptiveTrayIcon) {
-        SwapAdaptiveTrayIcon(target);
-        g_iconFrom = target;
-        g_iconTo = target;
-        g_iconFading = false;
-        return;
-    }
-    if (g_iconFading && g_iconTo == target) return;
-    if (!g_iconFading && g_iconWhite == target) {
-        g_iconTo = target;
-        return;
-    }
-    // Ease the own TW icon from the currently shown level to the new colour.
-    g_iconFrom = g_iconWhite;
-    g_iconTo = target;
-    g_iconFadeStart = NowMs();
-    g_iconFading = g_iconFrom != g_iconTo;
-}
-
-// Driven by the 16 ms timer: advances the own tray icon's colour fade at
-// frame rate with the same quick-out curve as the Explorer-side icons.
-void AdvanceAdaptiveTrayIcon() {
-    if (!g_iconFading) return;
-    const double elapsed = NowMs() - g_iconFadeStart;
-    double p = elapsed / kColorFadeMs;
-    p = p < 0.0 ? 0.0 : (p > 1.0 ? 1.0 : p);
-    const double eased = EaseOutCubic(p);
-    double level = g_iconFrom + (g_iconTo - g_iconFrom) * eased;
-    if (p >= 1.0) {
-        level = g_iconTo;
-        g_iconFading = false;
-    }
-    if (std::abs(level - g_iconWhite) >= 0.004 || p >= 1.0) {
-        SwapAdaptiveTrayIcon(level);
-    }
-}
-
 void ApplyMode(Mode mode) {
-    UpdateAdaptiveTrayIcon(mode);
     ProbeAllTaskbarXaml(mode == Mode::White ? 1 : 2);
     g_lastAppliedMode = mode;
     g_lastApplyTick = GetTickCount64();
@@ -698,15 +551,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uID = 1;
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAY;
-        if (!g_adaptiveTrayIcon) {
-            const double initialWhite = g_autoContrastMode == Mode::Black ? 0.0 : 1.0;
-            g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(initialWhite);
-            g_iconWhite = initialWhite;
-            g_iconFrom = initialWhite;
-            g_iconTo = initialWhite;
-            g_iconFading = false;
-        }
-        g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
+        if (!g_trayIcon) g_trayIcon = LoadTrayIcon();
+        g_nid.hIcon = g_trayIcon ? g_trayIcon : LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
         g_trayIconHidden = ReadHiddenPreference();
         if (!g_trayIconHidden) AddTrayIcon();
@@ -725,7 +571,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (luminance >= 0.0) UpdateAutoContrastMode(luminance);
         }
         ApplyModeIfNeeded();
-        AdvanceAdaptiveTrayIcon();
         // Shell_NotifyIcon can fail transiently while Explorer is busy (for
         // example right after a forced restart); keep trying until it takes.
         if (!g_trayIconHidden && !g_trayIconAdded && AddTrayIcon()) {
@@ -749,14 +594,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         Log(L"Exit requested; restoring taskbar and tray icon colours.");
-        g_iconFading = false;
         ProbeAllTaskbarXaml(0);
         ReleaseExplorerHooks();
         KillTimer(hwnd, kTimer);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
-        if (g_adaptiveTrayIcon) {
-            DestroyIcon(g_adaptiveTrayIcon);
-            g_adaptiveTrayIcon = nullptr;
+        if (g_trayIcon) {
+            DestroyIcon(g_trayIcon);
+            g_trayIcon = nullptr;
         }
         PostQuitMessage(0);
         return 0;
@@ -786,12 +630,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wc.hInstance = instance;
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    const double initialWhite = g_autoContrastMode == Mode::Black ? 0.0 : 1.0;
-    g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(initialWhite);
-    g_iconWhite = initialWhite;
-    g_iconFrom = initialWhite;
-    g_iconTo = initialWhite;
-    g_iconFading = false;
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(kAppIconResource));
     if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
