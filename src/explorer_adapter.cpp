@@ -49,6 +49,9 @@ using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
 
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
+// High bit in the color-command wParam: light refresh of already-tinted icons
+// only (no XAML tree scan); keeps in-place glyph changes responsive.
+constexpr WPARAM kRefreshIconsFlag = 0x100;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
 
@@ -528,10 +531,12 @@ struct TintedIconState {
     double originalOpacityValue = 1.0;
     uintptr_t trackedSource = 0;
     uint64_t generation = 0;
+    uint64_t lastHash = 0;
+    int lastWidth = 0;
+    int lastHeight = 0;
     bool pending = false;
     bool whiteShown = false;
     bool zeroLogged = false;
-    bool driftLogged = false;
     int readyMode = 0;
 };
 
@@ -635,7 +640,8 @@ std::wstring DescribeVisualAncestors(const DependencyObject& start, int levels) 
     return out.str();
 }
 
-std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {    auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
+std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {
+    auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
     if (!parent) {
         Log(L"Tray image tint skipped: source image is not hosted by a Grid.");
         return nullptr;
@@ -662,6 +668,12 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {    
     state->originalOpacityValue = image.Opacity();
     const auto source = image.Source();
     state->trackedSource = source ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
+    if (source) {
+        try {
+            const std::wstring sourceClass(winrt::get_class_name(source).c_str());
+            Log(L"Tray tint source type: " + sourceClass);
+        } catch (...) {}
+    }
 
     Image overlay;
     try {
@@ -718,6 +730,13 @@ winrt::fire_and_forget RenderTintedIconAsync(
         const int height = (std::min)(128, (std::max)(1,
             static_cast<int>(std::lround(heightDip * scale))));
 
+        // Explorer updates the input-method glyph inside the same ImageSource
+        // object, so a ready overlay is re-rendered on every white-mode tick.
+        // The previous white overlay stays visible on top while the original
+        // is made renderable underneath, so a refresh never blanks the icon.
+        const bool wasShown = state->whiteShown && state->readyMode == 1;
+        RestoreIconOpacity(state);
+
         RenderTargetBitmap rendered;
         co_await rendered.RenderAsync(image, width, height);
         if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
@@ -725,33 +744,35 @@ winrt::fire_and_forget RenderTintedIconAsync(
         const int pixelWidth = static_cast<int>(rendered.PixelWidth());
         const int pixelHeight = static_cast<int>(rendered.PixelHeight());
         if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
+            if (wasShown) image.Opacity(0.0);
             finish(false); co_return;
         }
         auto sourceBuffer = co_await rendered.GetPixelsAsync();
         if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
         const size_t requiredBytes = static_cast<size_t>(pixelWidth) *
                                      static_cast<size_t>(pixelHeight) * 4;
-        if (sourceBuffer.Length() < requiredBytes) { finish(false); co_return; }
+        if (sourceBuffer.Length() < requiredBytes) {
+            if (wasShown) image.Opacity(0.0);
+            finish(false); co_return;
+        }
         BYTE* sourcePixels = nullptr;
-        if (!GetBufferBytes(sourceBuffer, &sourcePixels)) { finish(false); co_return; }
+        if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
+            if (wasShown) image.Opacity(0.0);
+            finish(false); co_return;
+        }
 
-        WriteableBitmap tinted(pixelWidth, pixelHeight);
-        auto targetBuffer = tinted.PixelBuffer();
-        BYTE* targetPixels = nullptr;
-        if (!GetBufferBytes(targetBuffer, &targetPixels)) { finish(false); co_return; }
-        // Premultiplied BGRA: white with the original coverage as alpha.
         size_t covered = 0;
+        uint64_t hash = 1469598103934665603ULL;
         for (size_t i = 0; i < requiredBytes; i += 4) {
             const BYTE alpha = sourcePixels[i + 3];
             if (alpha) ++covered;
-            targetPixels[i + 0] = alpha;
-            targetPixels[i + 1] = alpha;
-            targetPixels[i + 2] = alpha;
-            targetPixels[i + 3] = alpha;
+            hash ^= static_cast<uint64_t>(alpha);
+            hash *= 1099511628211ULL;
         }
         if (covered == 0) {
-            // The icon bitmap was not ready when rendered; keep the original
-            // visible and try again on the next refresh.
+            // The icon bitmap was not ready when rendered; keep the current
+            // visuals and try again on the next refresh.
+            if (wasShown) image.Opacity(0.0);
             if (!state->zeroLogged) {
                 state->zeroLogged = true;
                 std::wstringstream line;
@@ -763,33 +784,66 @@ winrt::fire_and_forget RenderTintedIconAsync(
             co_return;
         }
         state->zeroLogged = false;
+
+        auto overlay = state->overlay.get();
+        if (!overlay) { if (wasShown) image.Opacity(0.0); finish(false); co_return; }
+
+        if (wasShown && hash == state->lastHash &&
+            pixelWidth == state->lastWidth && pixelHeight == state->lastHeight) {
+            // Same glyph as before: leave the existing overlay untouched.
+            if (overlay.Visibility() != Visibility::Visible) overlay.Visibility(Visibility::Visible);
+            image.Opacity(0.0);
+            finish(true);
+            co_return;
+        }
+
+        WriteableBitmap tinted(pixelWidth, pixelHeight);
+        auto targetBuffer = tinted.PixelBuffer();
+        BYTE* targetPixels = nullptr;
+        if (!GetBufferBytes(targetBuffer, &targetPixels)) {
+            if (wasShown) image.Opacity(0.0);
+            finish(false); co_return;
+        }
+        // Premultiplied BGRA: white with the original coverage as alpha.
+        for (size_t i = 0; i < requiredBytes; i += 4) {
+            const BYTE alpha = sourcePixels[i + 3];
+            targetPixels[i + 0] = alpha;
+            targetPixels[i + 1] = alpha;
+            targetPixels[i + 2] = alpha;
+            targetPixels[i + 3] = alpha;
+        }
         tinted.Invalidate();
 
         if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
-        auto overlay = state->overlay.get();
-        if (!overlay) { finish(false); co_return; }
         overlay.Source(tinted);
         overlay.Visibility(Visibility::Visible);
         image.Opacity(0.0);
+        state->lastHash = hash;
+        state->lastWidth = pixelWidth;
+        state->lastHeight = pixelHeight;
         state->whiteShown = true;
         state->readyMode = 1;
         finish(true);
         {
             std::wstringstream line;
-            line << L"Tray icon tint applied: " << pixelWidth << L"x" << pixelHeight
-                 << L" pixels, covered=" << covered
-                 << L", opacityAfter=" << image.Opacity()
-                 << L", overlayVisible=" << (overlay.Visibility() == Visibility::Visible ? 1 : 0)
+            line << L"Tray icon tint " << (wasShown ? L"updated: " : L"applied: ")
+                 << pixelWidth << L"x" << pixelHeight << L" pixels, covered=" << covered
                  << L", target=" << DescribeVisualAncestors(image, 3);
             Log(line.str());
         }
     } catch (const winrt::hresult_error& error) {
+        if (state->generation == generation && g_nativeTrayMode == 1 && state->whiteShown) {
+            try { image.Opacity(0.0); } catch (...) {}
+        }
         finish(false);
         std::wstringstream line;
         line << L"Tray image tint failed: HRESULT=0x" << std::hex
              << static_cast<unsigned long>(error.code());
         Log(line.str());
     } catch (...) {
+        if (state->generation == generation && g_nativeTrayMode == 1 && state->whiteShown) {
+            try { image.Opacity(0.0); } catch (...) {}
+        }
         finish(false);
         Log(L"Tray image tint failed with an unexpected exception.");
     }
@@ -816,58 +870,58 @@ void UpdateTintedIcon(const Image& image, int mode) {
         ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
     if (sourceIdentity != state->trackedSource) {
         state->trackedSource = sourceIdentity;
-        state->readyMode = 0;
-        state->pending = false;
+        state->lastHash = 0;
         state->zeroLogged = false;
-        ++state->generation;
+        if (state->pending) {
+            ++state->generation;
+            state->pending = false;
+        }
     }
 
     if (mode == 2) {
         // Light background: show the untouched original icon only.
-        if (state->pending || state->whiteShown) {
-            state->pending = false;
+        if (state->pending || state->whiteShown || state->readyMode != 0) {
             ++state->generation;
         }
+        state->pending = false;
+        state->whiteShown = false;
+        state->readyMode = 0;
+        state->lastHash = 0;
         RestoreIconOpacity(state);
         if (auto overlay = state->overlay.get()) {
             try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
         }
-        state->whiteShown = false;
-        state->readyMode = 0;
         return;
     }
 
-    // White background: keep an existing ready white overlay while a new
-    // render (if any) is in flight; never blank the icon meanwhile.
-    if (state->whiteShown && state->readyMode == 1 && !state->pending) {
-        auto img = state->image.get();
-        auto ov = state->overlay.get();
-        if (img && ov && img.Opacity() == 0.0 && ov.Visibility() == Visibility::Visible) return;
-        if (!state->driftLogged) {
-            state->driftLogged = true;
-            std::wstringstream line;
-            line << L"White overlay state changed by Explorer: imagePresent=" << (img ? 1 : 0)
-                 << L" overlayPresent=" << (ov ? 1 : 0);
-            if (img) line << L" opacity=" << img.Opacity();
-            if (ov) line << L" overlayVisible=" << (ov.Visibility() == Visibility::Visible ? 1 : 0);
-            Log(line.str());
-        }
-        return;
-    }
-    state->driftLogged = false;
-    if (state->pending) return;
-    if (!source || image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
-    // RenderTargetBitmap must see the original element; when a previous
-    // white overlay is already visible it stays on top during the render.
-    RestoreIconOpacity(state);
-    state->whiteShown = false;
-    if (auto overlay = state->overlay.get()) {
-        try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
-    }
+    if (!source || state->pending) return;
+    if (image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
     state->pending = true;
-    state->readyMode = 0;
     ++state->generation;
     RenderTintedIconAsync(winrt::make_weak(image), state, state->generation);
+}
+
+bool IsImageAttachedToTree(const Image& image) {
+    try {
+        return VisualTreeHelper::GetParent(image) != nullptr;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Called on Explorer's UI thread by the lightweight white-mode refresh tick.
+// Re-renders the small set of tracked icons so that in-place glyph changes
+// (the input-method 中/英/A indicator, EarTrumpet state) are picked up
+// without waiting for the next full XAML scan.
+void RefreshTintedIcons() {
+    if (g_nativeTrayMode != 1 || g_tintedIcons.empty()) return;
+    std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
+    for (const auto& state : snapshot) {
+        if (g_nativeTrayMode != 1) break;
+        auto image = state->image.get();
+        if (!image || !IsImageAttachedToTree(image)) continue;
+        UpdateTintedIcon(image, 1);
+    }
 }
 
 void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
@@ -929,12 +983,71 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
 }
 
 void SweepTintedIcons() {
-    g_tintedIcons.erase(
-        std::remove_if(g_tintedIcons.begin(), g_tintedIcons.end(),
-            [](const std::shared_ptr<TintedIconState>& state) {
-                return !state->image.get();
-            }),
-        g_tintedIcons.end());
+    for (auto it = g_tintedIcons.begin(); it != g_tintedIcons.end();) {
+        auto state = *it;
+        auto image = state->image.get();
+        if (!image || !IsImageAttachedToTree(image)) {
+            // Explorer may drop an Image from the visual tree while the
+            // object is still alive; never leave its overlay behind.
+            DetachOverlay(state);
+            state->whiteShown = false;
+            state->readyMode = 0;
+            state->pending = false;
+            ++state->generation;
+            it = g_tintedIcons.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool IsTrackedOverlay(const UIElement& element) {
+    const auto identity = winrt::get_abi(element);
+    for (const auto& state : g_tintedIcons) {
+        auto overlay = state->overlay.get();
+        if (overlay && winrt::get_abi(overlay) == identity) return true;
+    }
+    return false;
+}
+
+void CollectUntrackedOverlays(const UIElement& element, int depth, std::vector<Image>& stale) {
+    if (depth > 25) return;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        if (framework) {
+            const std::wstring name(framework.Name().c_str());
+            if (name == L"TrayWhiteImageTintOverlay") {
+                if (!IsTrackedOverlay(element)) {
+                    if (auto image = framework.try_as<Image>()) stale.push_back(image);
+                }
+                return;
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) CollectUntrackedOverlays(child, depth + 1, stale);
+        }
+    } catch (...) {}
+}
+
+void RemoveUntrackedOverlays(const UIElement& root) {
+    std::vector<Image> stale;
+    CollectUntrackedOverlays(root, 0, stale);
+    for (const auto& overlay : stale) {
+        try {
+            auto parent = VisualTreeHelper::GetParent(overlay).try_as<Panel>();
+            if (!parent) continue;
+            auto children = parent.Children();
+            for (uint32_t index = 0; index < children.Size(); ++index) {
+                if (children.GetAt(index) == overlay) {
+                    children.RemoveAt(index);
+                    Log(L"Removed an untracked tray tint overlay.");
+                    break;
+                }
+            }
+        } catch (...) {}
+    }
 }
 
 UIElement FindSystemTrayFrame(const UIElement& element, int depth) {
@@ -963,6 +1076,7 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     if (mode == 0) RestoreAllTintedIcons();
     UIElement tray = FindSystemTrayFrame(root, 0);
     if (!tray) tray = root;
+    RemoveUntrackedOverlays(tray);
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
     if (mode != 0) {
@@ -1063,10 +1177,15 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
             DWORD processId = 0;
             GetWindowThreadProcessId(call->hwnd, &processId);
             if (processId == GetCurrentProcessId()) {
-                wchar_t className[128]{};
-                GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
-                const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
-                ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
+                const WPARAM messageParam = call->wParam;
+                if (messageParam & kRefreshIconsFlag) {
+                    RefreshTintedIcons();
+                } else {
+                    wchar_t className[128]{};
+                    GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
+                    const bool secondary = wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+                    ProbeTaskbar(call->hwnd, secondary, static_cast<int>(messageParam));
+                }
             }
         }
     }

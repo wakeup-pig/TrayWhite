@@ -23,10 +23,14 @@ namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
+constexpr WPARAM kWhiteRefreshFlag = 0x100;
 // The sample timer runs every 50 ms, but the Explorer side is only contacted
 // when the decision changes or on this slow heartbeat (to pick up tray icons
 // that appeared or were rebuilt since the last pass).
 constexpr ULONGLONG kRefreshIntervalMs = 3000;
+// While icons are tinted white, re-render the tracked tray glyphs a few times
+// a second so in-place glyph changes (input method 中/英/A) show up promptly.
+constexpr ULONGLONG kWhiteIconRefreshMs = 250;
 
 enum class Mode { Auto, White, Black };
 Mode g_mode = Mode::Auto;
@@ -34,6 +38,7 @@ Mode g_autoContrastMode = Mode::White;
 bool g_autoInitialized = false;
 Mode g_lastAppliedMode = Mode::Auto;
 ULONGLONG g_lastApplyTick = 0;
+ULONGLONG g_lastIconRefreshTick = 0;
 HWND g_hwnd = nullptr;
 UINT g_taskbarCreatedMessage = 0;
 NOTIFYICONDATAW g_nid{};
@@ -259,6 +264,22 @@ void ProbeAllTaskbarXaml(int colorMode) {
     }
 }
 
+void SendExplorerIconRefresh() {
+    if (g_explorerHooks.empty()) return;
+    const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ColorCommand.v2");
+    if (!probeMessage) return;
+    auto ping = [&](HWND taskbar) {
+        if (!taskbar) return;
+        SendMessageTimeoutW(taskbar, probeMessage, kWhiteRefreshFlag, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, nullptr);
+    };
+    ping(FindWindowW(L"Shell_TrayWnd", nullptr));
+    HWND after = nullptr;
+    while ((after = FindWindowExW(nullptr, after, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        ping(after);
+    }
+}
+
 Mode EffectiveMode() {
     return g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
 }
@@ -357,6 +378,12 @@ void ApplyModeIfNeeded() {
     const ULONGLONG now = GetTickCount64();
     if (effective != g_lastAppliedMode || now - g_lastApplyTick >= kRefreshIntervalMs) {
         ApplyMode(effective);
+        g_lastIconRefreshTick = now;
+        return;
+    }
+    if (effective == Mode::White && now - g_lastIconRefreshTick >= kWhiteIconRefreshMs) {
+        g_lastIconRefreshTick = now;
+        SendExplorerIconRefresh();
     }
 }
 
