@@ -1408,8 +1408,8 @@ void ApplyNativeTrayElementsRecursive(
             // > Base > InnerTextBlock for supplementary IME glyphs.
             if (!nextWeChat) {
                 ApplyImeKnownWindowsLayout(
-                    framework, className, frameworkName, insideImeStack,
-                    mode, changed);
+                    framework, std::wstring(className.c_str()), frameworkName,
+                    insideImeStack, mode, changed);
             }
 
             // Windows 11 exposes the actual 中 / 英 / A label on this named
