@@ -531,6 +531,7 @@ struct TintedIconState {
     bool pending = false;
     bool whiteShown = false;
     bool zeroLogged = false;
+    bool driftLogged = false;
     int readyMode = 0;
 };
 
@@ -603,8 +604,38 @@ void RestoreAllTintedIcons() {
     g_tintedIcons.clear();
 }
 
-std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {
-    auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
+std::wstring DescribeVisualAncestors(const DependencyObject& start, int levels) {
+    std::wstringstream out;
+    DependencyObject current = start;
+    for (int i = 0; i < levels && current; ++i) {
+        try {
+            std::wstring piece;
+            if (auto framework = current.try_as<FrameworkElement>()) {
+                piece = winrt::get_class_name(framework).c_str();
+                const std::wstring name(framework.Name().c_str());
+                if (!name.empty()) piece += L"#" + name;
+                try {
+                    std::wstring an(winrt::Windows::UI::Xaml::Automation::AutomationProperties::
+                        GetName(framework).c_str());
+                    for (auto& ch : an) {
+                        if (ch == L'\r' || ch == L'\n') ch = L' ';
+                    }
+                    if (!an.empty()) {
+                        if (an.size() > 36) an.resize(36);
+                        piece += L"{\"" + an + L"\"}";
+                    }
+                } catch (...) {}
+            } else {
+                piece = winrt::get_class_name(current).c_str();
+            }
+            out << (i ? L" < " : L"") << piece;
+            current = VisualTreeHelper::GetParent(current);
+        } catch (...) { break; }
+    }
+    return out.str();
+}
+
+std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {    auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
     if (!parent) {
         Log(L"Tray image tint skipped: source image is not hosted by a Grid.");
         return nullptr;
@@ -660,7 +691,7 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {
     Grid::SetColumnSpan(overlay, Grid::GetColumnSpan(image));
     children.InsertAt(index + 1, overlay);
     state->overlay = winrt::make_weak(overlay);
-    Log(L"Tray image tint overlay created for a LanguageImageIconContent / EarTrumpet image.");
+    Log(L"Tray image tint overlay created for: " + DescribeVisualAncestors(image, 7));
     return state;
 }
 
@@ -746,7 +777,10 @@ winrt::fire_and_forget RenderTintedIconAsync(
         {
             std::wstringstream line;
             line << L"Tray icon tint applied: " << pixelWidth << L"x" << pixelHeight
-                 << L" pixels, covered=" << covered << L".";
+                 << L" pixels, covered=" << covered
+                 << L", opacityAfter=" << image.Opacity()
+                 << L", overlayVisible=" << (overlay.Visibility() == Visibility::Visible ? 1 : 0)
+                 << L", target=" << DescribeVisualAncestors(image, 3);
             Log(line.str());
         }
     } catch (const winrt::hresult_error& error) {
@@ -805,7 +839,22 @@ void UpdateTintedIcon(const Image& image, int mode) {
 
     // White background: keep an existing ready white overlay while a new
     // render (if any) is in flight; never blank the icon meanwhile.
-    if (state->whiteShown && state->readyMode == 1 && !state->pending) return;
+    if (state->whiteShown && state->readyMode == 1 && !state->pending) {
+        auto img = state->image.get();
+        auto ov = state->overlay.get();
+        if (img && ov && img.Opacity() == 0.0 && ov.Visibility() == Visibility::Visible) return;
+        if (!state->driftLogged) {
+            state->driftLogged = true;
+            std::wstringstream line;
+            line << L"White overlay state changed by Explorer: imagePresent=" << (img ? 1 : 0)
+                 << L" overlayPresent=" << (ov ? 1 : 0);
+            if (img) line << L" opacity=" << img.Opacity();
+            if (ov) line << L" overlayVisible=" << (ov.Visibility() == Visibility::Visible ? 1 : 0);
+            Log(line.str());
+        }
+        return;
+    }
+    state->driftLogged = false;
     if (state->pending) return;
     if (!source || image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
     // RenderTargetBitmap must see the original element; when a previous
