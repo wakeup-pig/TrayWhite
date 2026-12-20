@@ -94,6 +94,80 @@ void Log(const std::wstring& message) {
     CloseHandle(file);
 }
 
+std::wstring DumpEscape(const std::wstring& value, size_t limit = 100) {
+    std::wstring out;
+    const size_t count = value.size() < limit ? value.size() : limit;
+    wchar_t buffer[8]{};
+    for (size_t i = 0; i < count; ++i) {
+        const wchar_t ch = value[i];
+        if (ch >= 0x20 && ch < 0x7F) {
+            out += ch;
+        } else {
+            swprintf_s(buffer, L"\\u%04X", static_cast<unsigned>(ch & 0xFFFF));
+            out += buffer;
+        }
+    }
+    if (value.size() > limit) out += L"...";
+    return out;
+}
+
+void DumpTreeLog(const std::wstring& line, bool first) {
+    wchar_t localAppData[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
+    if (length == 0 || length >= ARRAYSIZE(localAppData)) return;
+    const std::wstring folder = std::wstring(localAppData) + L"\\" + kLogFolderName;
+    CreateDirectoryW(folder.c_str(), nullptr);
+    const std::wstring path = folder + L"\\xamltree.log";
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, first ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    const std::wstring text = line + L"\r\n";
+    DWORD written = 0;
+    WriteFile(file, text.c_str(), static_cast<DWORD>(text.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(file);
+}
+
+void DumpXamlTree(const UIElement& element, int depth, int& visited, bool& first) {
+    if (depth > 50 || visited >= 6000) return;
+    ++visited;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        if (framework) {
+            std::wstringstream line;
+            line << L"[" << visited << L"] d" << depth
+                 << L" class=" << winrt::get_class_name(framework).c_str()
+                 << L" name=" << DumpEscape(framework.Name().c_str());
+            try {
+                const std::wstring an(winrt::Windows::UI::Xaml::Automation::
+                    AutomationProperties::GetName(framework).c_str());
+                if (!an.empty()) line << L" an=" << DumpEscape(an, 70);
+            } catch (...) {}
+            if (auto text = framework.try_as<TextBlock>()) {
+                line << L" text=" << DumpEscape(text.Text().c_str());
+            }
+            if (auto image = framework.try_as<Image>()) {
+                const auto source = image.Source();
+                line << L" src=" << (source
+                    ? winrt::get_class_name(source).c_str() : L"null");
+            }
+            line << L" size=" << static_cast<int>(framework.ActualWidth() + 0.5)
+                 << L"x" << static_cast<int>(framework.ActualHeight() + 0.5)
+                 << L" vis=" << static_cast<int>(framework.Visibility())
+                 << L" op=" << framework.Opacity();
+            DumpTreeLog(line.str(), first);
+            first = false;
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count && visited < 6000; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) DumpXamlTree(child, depth + 1, visited, first);
+        }
+    } catch (...) {
+        DumpTreeLog(L"<dump exception>", false);
+    }
+}
+
 bool IsReadable(const void* address, size_t bytes) {
     if (!address || bytes == 0) return false;
     MEMORY_BASIC_INFORMATION info{};
@@ -1286,6 +1360,21 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
 
         UIElement content = root.Content();
         if (!content) return;
+        if (mode == 3) {
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            std::wstringstream head;
+            head << L"===== XAML tree dump " << now.wHour << L":" << now.wMinute << L":"
+                 << now.wSecond << (secondary ? L" (secondary)" : L" (primary)") << L" =====";
+            int visited = 0;
+            bool first = true;
+            // Write the header through the same append path after truncating.
+            DumpTreeLog(head.str(), true);
+            first = false;
+            DumpXamlTree(content, 0, visited, first);
+            DumpTreeLog(L"===== visited=" + std::to_wstring(visited) + L" =====", false);
+            return;
+        }
         g_nativeTrayMode = mode;
         int changed = 0;
         ApplyNamedClockText(content, 0, changed, mode);
