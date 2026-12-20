@@ -1200,6 +1200,52 @@ void EnsureControlForegroundObserver(const Control& control) {
     g_controlForegroundObservers.push_back({ weak, token });
 }
 
+// The Chinese/English IME indicator is the supplementary glyph inside
+// SystemTray.TextIconContent. Its child TextBlock can be assigned a new
+// Foreground and then immediately inherit/reapply the AdaptiveTextBlock
+// parent's theme brush. Recolor the named Base parent as well as the glyph.
+void ApplyImeAdaptiveParentForeground(const TextBlock& glyph, int mode) {
+    try {
+        DependencyObject parent = VisualTreeHelper::GetParent(glyph);
+        FrameworkElement adaptiveBase{ nullptr };
+        bool insideTextIconContent = false;
+        for (int depth = 0; parent && depth < 16; ++depth) {
+            auto framework = parent.try_as<FrameworkElement>();
+            if (framework) {
+                const auto className = winrt::get_class_name(framework);
+                if (className == L"SystemTray.TextIconContent" ||
+                    className == L"SystemTray.LanguageTextIconContent") {
+                    insideTextIconContent = true;
+                    break;
+                }
+                if (framework.Name() == L"Base")
+                    adaptiveBase = framework;
+            }
+            parent = VisualTreeHelper::GetParent(parent);
+        }
+        if (!insideTextIconContent || !adaptiveBase) return;
+
+        if (auto control = adaptiveBase.try_as<Control>()) {
+            ApplySavedControlForeground(control, mode);
+            if (mode != 0) EnsureControlForegroundObserver(control);
+            Log(L"IME supplementary glyph AdaptiveTextBlock Base foreground updated/restored.");
+        } else if (auto text = adaptiveBase.try_as<TextBlock>()) {
+            ApplySavedTextForeground(text, mode);
+            if (mode != 0) EnsureImeForegroundObserver(text);
+            Log(L"IME supplementary glyph Base TextBlock foreground updated/restored.");
+        } else {
+            Log(L"IME glyph matched but AdaptiveTextBlock Base has no foreground-capable XAML type.");
+        }
+    } catch (const winrt::hresult_error& error) {
+        std::wstringstream line;
+        line << L"IME AdaptiveTextBlock parent update failed: HRESULT=0x"
+             << std::hex << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {
+        Log(L"IME AdaptiveTextBlock parent update failed unexpectedly.");
+    }
+}
+
 void ApplySavedIconForeground(const IconElement& icon, int mode) {
     std::lock_guard<std::mutex> lock(g_savedIconForegroundsMutex);
     auto found = g_savedIconForegrounds.end();
@@ -1422,6 +1468,8 @@ void ApplyNativeTrayElementsRecursive(
                     nativeChevronText || earTrumpetText) {
                     ApplySavedTextForeground(text, mode);
                     if (mode != 0) EnsureImeForegroundObserver(text);
+                    if (nativeLanguageIndicator)
+                        ApplyImeAdaptiveParentForeground(text, mode);
                     ++changed;
                     if (nativeVolumeOrNetwork) {
                         Log(IsVolumeGlyph(value)
@@ -1613,6 +1661,7 @@ void ApplyImeStatusRecursive(
                         IsImeStatusGlyph(accessibleName)) {
                         ApplySavedTextForeground(text, mode);
                         if (mode != 0) EnsureImeForegroundObserver(text);
+                        ApplyImeAdaptiveParentForeground(text, mode);
                         ++matched;
                         std::wstringstream line;
                         line << L"Dedicated IME pass applied TextBlock text=\"" << visibleText
