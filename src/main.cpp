@@ -108,6 +108,50 @@ bool SetStartup(bool enabled) {
     return rc == ERROR_SUCCESS;
 }
 
+bool IsStartupEnabled() {
+    HKEY key{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+    const LONG rc = RegQueryValueExW(key, L"TrayWhite", nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
+bool ReadStartupPreference() {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    HKEY key{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TrayWhite", 0,
+            KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(key, L"Startup", nullptr, nullptr,
+                reinterpret_cast<BYTE*>(&value), &size) != ERROR_SUCCESS ||
+            size != sizeof(value)) {
+            value = 1;
+        }
+        RegCloseKey(key);
+    }
+    return value != 0;
+}
+
+bool WriteStartupPreference(bool enabled) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TrayWhite", 0, nullptr, 0,
+            KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    const DWORD value = enabled ? 1 : 0;
+    const LONG rc = RegSetValueExW(key, L"Startup", 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
+void ToggleStartup() {
+    const bool enable = !IsStartupEnabled();
+    if (SetStartup(enable) && WriteStartupPreference(enable)) {
+        Log(enable ? L"Startup enabled." : L"Startup disabled.");
+    }
+}
+
 double Linear(double x) {
     return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
 }
@@ -399,6 +443,7 @@ void ShowMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::White ? MF_CHECKED : 0), 2, L"白色");
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"黑色");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (IsStartupEnabled() ? MF_CHECKED : 0), 6, L"开机自启动");
     AppendMenuW(menu, MF_STRING, 4, L"退出");
     POINT point{};
     GetCursorPos(&point);
@@ -410,6 +455,7 @@ void ShowMenu(HWND hwnd) {
     if (cmd == 2) SetMode(Mode::White);
     if (cmd == 3) SetMode(Mode::Black);
     if (cmd == 4) DestroyWindow(hwnd);
+    if (cmd == 6) ToggleStartup();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -440,7 +486,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
         Shell_NotifyIconW(NIM_ADD, &g_nid);
         SetTimer(hwnd, kTimer, 50, nullptr);
-        SetStartup(true);
+        SetStartup(ReadStartupPreference());
         std::wstringstream startup;
         startup << L"Started. PID=" << GetCurrentProcessId()
                 << L" mode=" << ModeName(g_mode) << L".";
@@ -464,6 +510,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 2: SetMode(Mode::White); break;
         case 3: SetMode(Mode::Black); break;
         case 5: DestroyWindow(hwnd); break;
+        case 6: ToggleStartup(); break;
         default: break;
         }
         return 0;

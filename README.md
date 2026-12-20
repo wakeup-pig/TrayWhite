@@ -4,12 +4,12 @@ Windows 11 任务栏托盘图标自动黑白适配小工具：深色任务栏背
 
 ## 工作方式
 
-- 后台常驻，无主窗口；右键托盘图标可切换 **自动跟随背景 / 白色 / 黑色 / 退出**。
+- 后台常驻，无主窗口；右键托盘图标可切换 **自动跟随背景 / 白色 / 黑色 / 开机自启动 / 退出**。
 - 「自动跟随背景」持续采样任务栏实际底色亮度（带迟滞，避免闪烁），只在状态真正改变时通知 Explorer 更新颜色。
 - 两个文件，无运行库、无安装程序：
   - `TrayWhite.exe`
   - `TrayWhiteExplorerAdapter.dll`（必须与 EXE 放在同一文件夹）
-- 首次运行自动写入当前用户的开机启动项（`HKCU\...\Run\TrayWhite`）。
+- 默认开启开机自启动（`HKCU\...\Run\TrayWhite` 指向当前 EXE 路径）；可在右键菜单勾选/取消「开机自启动」，选择会记在 `HKCU\Software\TrayWhite\Startup`。
 - 退出时恢复所有被修改的托盘文字/图标与 Explorer 内部状态；不常驻占用 DLL。
 
 ## 处理范围
@@ -36,7 +36,7 @@ Windows 11 任务栏托盘图标自动黑白适配小工具：深色任务栏背
    https://github.com/wakeup-pig/TrayWhite/releases/tag/build-latest
    （`TrayWhite-Windows-x64.zip`，或单独下载 `TrayWhite.exe` 与 `TrayWhiteExplorerAdapter.dll`）
 2. 解压到任意文件夹（两个文件必须在同一目录），双击 `TrayWhite.exe`。
-3. 右键托盘中的 `TW` 图标可切换模式或退出。
+3. 右键托盘中的 `TW` 图标可切换模式、开关「开机自启动」或退出。
 4. 退出后可直接删除或替换文件夹中的程序文件。
 
 日志：`%LOCALAPPDATA%\TrayWhite\traywhite.log`
