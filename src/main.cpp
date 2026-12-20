@@ -407,7 +407,7 @@ Mode EffectiveMode() {
 void ReleaseExplorerHooks() {
     for (auto& state : g_explorerHooks) {
         if (state.hook) UnhookWindowsHookEx(state.hook);
-        if (state.module) FreeLibrary(state.module);
+        if (state.module && !(g_exitDiag & 8)) FreeLibrary(state.module);
     }
     g_explorerHooks.clear();
 }
@@ -645,6 +645,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 10: g_exitDiag = 1; DestroyWindow(hwnd); break;
         case 11: g_exitDiag = 2; DestroyWindow(hwnd); break;
         case 12: g_exitDiag = 4; DestroyWindow(hwnd); break;
+        case 13: g_exitDiag = 8; DestroyWindow(hwnd); break;
         case 6: ToggleStartup(); break;
         case 7: HideTrayIcon(); break;
         default: break;
@@ -655,8 +656,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_iconFading = false;
         if (!(g_exitDiag & 1)) ProbeAllTaskbarXaml(0);
         Log(L"Exit step: restore finished.");
-        if (!(g_exitDiag & 2)) ReleaseExplorerHooks();
-        Log(L"Exit step: hooks released.");
+        if (!(g_exitDiag & 2)) {
+            ReleaseExplorerHooks();
+            Log(L"Exit step: hooks released.");
+        } else {
+            Log(L"Exit step: hooks kept (diag).");
+        }
         KillTimer(hwnd, kTimer);
         if (!(g_exitDiag & 4)) {
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
