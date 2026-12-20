@@ -58,6 +58,19 @@ constexpr WPARAM kRefreshIconsFlag = 0x100;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
 
+int g_nativeTrayMode = 2;  // 0 = restore, 1 = white, 2 = black
+int g_lastVisualMode = 0;  // mode whose colour is currently displayed
+constexpr ULONGLONG kFadeDurationMs = 260;
+
+double Clamp01(double value) {
+    return value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
+}
+
+double EaseInOutCubic(double t) {
+    t = Clamp01(t);
+    return t < 0.5 ? 4.0 * t * t * t : 1.0 - std::pow(-2.0 * t + 2.0, 3.0) / 2.0;
+}
+
 struct SavedForeground {
     winrt::weak_ref<TextBlock> element;
     Brush original{ nullptr };
@@ -107,17 +120,6 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
     if (!current || winrt::get_abi(current) != winrt::get_abi(g_textBrush)) {
         text.Foreground(g_textBrush);
     }
-}
-int g_lastVisualMode = 0;  // mode whose colour is currently displayed
-constexpr ULONGLONG kFadeDurationMs = 260;
-
-double Clamp01(double value) {
-    return value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
-}
-
-double EaseInOutCubic(double t) {
-    t = Clamp01(t);
-    return t < 0.5 ? 4.0 * t * t * t : 1.0 - std::pow(-2.0 * t + 2.0, 3.0) / 2.0;
 }
 
 void Log(const std::wstring& message) {
