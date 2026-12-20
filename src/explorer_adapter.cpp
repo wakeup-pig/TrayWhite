@@ -844,8 +844,49 @@ void ConfigureOverlayLike(Image& overlay, const Image& image) {
     overlay.VerticalAlignment(image.VerticalAlignment());
     overlay.FlowDirection(image.FlowDirection());
     overlay.UseLayoutRounding(image.UseLayoutRounding());
-    overlay.Clip(image.Clip());
-    overlay.RenderTransform(image.RenderTransform());
+    // A Transform or Clip instance belongs to one visual only; handing the
+    // source image's instance to the overlay would corrupt Explorer's XAML
+    // tree. Copy plain transforms into fresh objects and keep the overlay
+    // otherwise untransformed/unclipped.
+    try {
+        auto transform = image.RenderTransform();
+        if (transform) {
+            const std::wstring transformClass(winrt::get_class_name(transform).c_str());
+            Log(L"Overlay source transform: " + transformClass);
+            if (transformClass == L"Windows.UI.Xaml.Media.TranslateTransform") {
+                auto source = transform.try_as<winrt::Windows::UI::Xaml::Media::TranslateTransform>();
+                winrt::Windows::UI::Xaml::Media::TranslateTransform copy;
+                copy.X(source.X());
+                copy.Y(source.Y());
+                overlay.RenderTransform(copy);
+            } else if (transformClass == L"Windows.UI.Xaml.Media.ScaleTransform") {
+                auto source = transform.try_as<winrt::Windows::UI::Xaml::Media::ScaleTransform>();
+                winrt::Windows::UI::Xaml::Media::ScaleTransform copy;
+                copy.ScaleX(source.ScaleX());
+                copy.ScaleY(source.ScaleY());
+                copy.CenterX(source.CenterX());
+                copy.CenterY(source.CenterY());
+                overlay.RenderTransform(copy);
+            } else if (transformClass == L"Windows.UI.Xaml.Media.RotateTransform") {
+                auto source = transform.try_as<winrt::Windows::UI::Xaml::Media::RotateTransform>();
+                winrt::Windows::UI::Xaml::Media::RotateTransform copy;
+                copy.Angle(source.Angle());
+                copy.CenterX(source.CenterX());
+                copy.CenterY(source.CenterY());
+                overlay.RenderTransform(copy);
+            }
+        }
+        auto clip = image.Clip();
+        if (clip) {
+            const std::wstring clipClass(winrt::get_class_name(clip).c_str());
+            Log(L"Overlay source clip: " + clipClass);
+            if (auto rectangle = clip.try_as<winrt::Windows::UI::Xaml::Media::RectangleGeometry>()) {
+                winrt::Windows::UI::Xaml::Media::RectangleGeometry copy;
+                copy.Rect(rectangle.Rect());
+                overlay.Clip(copy);
+            }
+        }
+    } catch (...) {}
     overlay.RenderTransformOrigin(image.RenderTransformOrigin());
     Grid::SetRow(overlay, Grid::GetRow(image));
     Grid::SetColumn(overlay, Grid::GetColumn(image));

@@ -56,9 +56,6 @@ double g_iconFrom = 1.0;
 double g_iconTo = 1.0;
 ULONGLONG g_iconFadeStart = 0;
 bool g_iconFading = false;
-// Diagnostic exit variants: bit0 skip restore, bit1 skip hook release,
-// bit2 skip tray-icon removal. 0 = normal exit.
-int g_exitDiag = 0;
 
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
@@ -407,7 +404,7 @@ Mode EffectiveMode() {
 void ReleaseExplorerHooks() {
     for (auto& state : g_explorerHooks) {
         if (state.hook) UnhookWindowsHookEx(state.hook);
-        if (state.module && !(g_exitDiag & 8)) FreeLibrary(state.module);
+        if (state.module) FreeLibrary(state.module);
     }
     g_explorerHooks.clear();
 }
@@ -642,10 +639,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 2: SetMode(Mode::White); break;
         case 3: SetMode(Mode::Black); break;
         case 5: DestroyWindow(hwnd); break;
-        case 10: g_exitDiag = 1; DestroyWindow(hwnd); break;
-        case 11: g_exitDiag = 2; DestroyWindow(hwnd); break;
-        case 12: g_exitDiag = 4; DestroyWindow(hwnd); break;
-        case 13: g_exitDiag = 8; DestroyWindow(hwnd); break;
         case 6: ToggleStartup(); break;
         case 7: HideTrayIcon(); break;
         default: break;
@@ -654,26 +647,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         Log(L"Exit requested; restoring taskbar and tray icon colours.");
         g_iconFading = false;
-        if (!(g_exitDiag & 1)) ProbeAllTaskbarXaml(0);
-        Log(L"Exit step: restore finished.");
-        if (!(g_exitDiag & 2)) {
-            ReleaseExplorerHooks();
-            Log(L"Exit step: hooks released.");
-        } else {
-            Log(L"Exit step: hooks kept (diag).");
-        }
+        ProbeAllTaskbarXaml(0);
+        ReleaseExplorerHooks();
         KillTimer(hwnd, kTimer);
-        if (!(g_exitDiag & 4)) {
-            Shell_NotifyIconW(NIM_DELETE, &g_nid);
-            Log(L"Exit step: tray icon delete sent.");
-            if (g_adaptiveTrayIcon) {
-                DestroyIcon(g_adaptiveTrayIcon);
-                g_adaptiveTrayIcon = nullptr;
-            }
-            Log(L"Exit step: tray icon destroyed.");
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        if (g_adaptiveTrayIcon) {
+            DestroyIcon(g_adaptiveTrayIcon);
+            g_adaptiveTrayIcon = nullptr;
         }
         PostQuitMessage(0);
-        Log(L"Exit step: quit posted.");
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
