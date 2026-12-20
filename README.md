@@ -19,16 +19,16 @@ Windows 11 任务栏托盘图标自动黑白适配小工具：深色任务栏背
 - 时间、日期（作为一组同步切换）
 - 原生 Wi-Fi / 网络图标、原生音量图标
 - 隐藏图标箭头 `^`
-- 输入法状态「中 / 英 / A」图标
+- 输入法状态「中 / 英 / A」图标（任务栏输入指示的字形，随背景变白 / 变黑）
 - EarTrumpet 托盘图标
 
-不处理：
+不处理（始终保持原色）：
 
-- 微信及微信输入法的图标 / 徽标保持原色
+- 微信及微信输入法的图标 / 徽标（包括任务栏上的输入法徽标，即 `LanguageImageIconContent` 图标）
 - 其他未列出的第三方托盘图标
 - 电池、麦克风图标（本项目不涉及）
 
-实现说明：时间、日期、网络/音量字形、`^` 与文本形态的输入法指示直接修改 XAML `TextBlock.Foreground`；「中/英/A」与 EarTrumpet 在当前 Windows 11 上是位图 `Image`，为其叠加一层同尺寸、保留原始透明轮廓的白色剪影（浅色背景时只显示原图），原始 `Image.Source` 与 Explorer 绑定保持不变。
+实现说明：时间、日期、网络/音量字形、`^` 与文本形态的输入法指示直接修改 XAML `TextBlock.Foreground`；「中/英/A」与 EarTrumpet 在当前 Windows 11 上是位图 `Image`，为其叠加一层同尺寸、保留原始透明轮廓的白色剪影（浅色背景时只显示原图），原始 `Image.Source` 与 Explorer 绑定保持不变。`SystemTray.LanguageImageIconContent` 子树整体跳过，不做任何修改。
 
 ## 使用
 
