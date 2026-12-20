@@ -674,6 +674,15 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(
     state->host = winrt::make_weak(parent.try_as<Panel>());
     state->originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
     state->originalOpacityValue = image.Opacity();
+    if (state->originalOpacityValue <= 0.01) {
+        // An earlier instance that was terminated before it could restore
+        // (e.g. forced process kill) leaves the original Image at Opacity 0.
+        // Never adopt that as the icon's normal opacity: the new overlay
+        // would inherit it and both the icon and its overlay stay invisible.
+        state->originalOpacity = DependencyProperty::UnsetValue();
+        state->originalOpacityValue = 1.0;
+        try { image.ClearValue(UIElement::OpacityProperty()); } catch (...) {}
+    }
     const auto source = image.Source();
     state->trackedSource = source ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
     if (source) {
@@ -1115,6 +1124,16 @@ void RemoveUntrackedOverlays(const UIElement& root) {
             auto parent = VisualTreeHelper::GetParent(overlay).try_as<Panel>();
             if (!parent) continue;
             auto children = parent.Children();
+            // A killed instance leaves its overlay behind while the original
+            // Image underneath is still at Opacity 0. Make that sibling
+            // visible again before dropping the stale overlay.
+            for (uint32_t siblingIndex = 0; siblingIndex < children.Size(); ++siblingIndex) {
+                auto sibling = children.GetAt(siblingIndex).try_as<Image>();
+                if (!sibling || sibling == overlay) continue;
+                const std::wstring siblingName(sibling.Name().c_str());
+                if (siblingName == L"TrayWhiteImageTintOverlay") continue;
+                try { sibling.ClearValue(UIElement::OpacityProperty()); } catch (...) {}
+            }
             for (uint32_t index = 0; index < children.Size(); ++index) {
                 if (children.GetAt(index) == overlay) {
                     children.RemoveAt(index);
