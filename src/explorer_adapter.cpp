@@ -167,7 +167,7 @@ void DumpXamlTree(const UIElement& element, int depth, int& visited) {
             try {
                 const auto accessibleName = winrt::Windows::UI::Xaml::Automation::
                     AutomationProperties::GetName(framework);
-                if (accessibleName && accessibleName.size() > 0)
+                if (accessibleName.size() > 0)
                     line << L" an=" << EscapedForLog(accessibleName.c_str(), 64);
             } catch (...) {}
             if (auto text = framework.try_as<TextBlock>()) {
