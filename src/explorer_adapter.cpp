@@ -548,6 +548,10 @@ struct TintedIconState {
 std::wstring g_lastTraySummary;
 
 std::vector<std::shared_ptr<TintedIconState>> g_tintedIcons;
+// The SystemTrayFrame the tracked icons live under, so the fast refresh tick
+// can rescan for icons Explorer rebuilt (e.g. when the input method changes)
+// without waiting for the next full probe.
+winrt::weak_ref<UIElement> g_trayRoot;
 
 std::shared_ptr<TintedIconState> FindTintedIcon(const Image& image) {
     const auto identity = winrt::get_abi(image);
@@ -979,20 +983,38 @@ bool IsImageAttachedToTree(const Image& image) {
     }
 }
 
+void SweepTintedIcons();
+void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
+                    bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat,
+                    bool inLanguageBadge, int mode, bool refreshExisting = true);
+
 // Called on Explorer's UI thread by the lightweight white-mode refresh tick.
 // Re-renders the small set of tracked icons so that in-place glyph changes
 // (the input-method 中/英/A indicator, EarTrumpet state) are picked up
 // without waiting for the next full XAML scan.
 void RefreshTintedIcons() {
-    if (g_nativeTrayMode != 1 || g_tintedIcons.empty()) return;
+    if (g_nativeTrayMode != 1) return;
     static uint64_t refreshTick = 0;
     ++refreshTick;
+    // The input-method glyph can change on any key press; the other tracked
+    // icons only change rarely, so refresh them every 4th tick.
+    const bool slowDue = (refreshTick % 4) == 0;
+
+    if (auto tray = g_trayRoot.get()) {
+        // Switching the input method makes Explorer rebuild or swap the input
+        // indicator's Image. Remove overlays whose Image already left the
+        // tree and rescan every tick, so a rebuilt icon is tinted within one
+        // tick instead of staying untinted until the next 3 s full probe.
+        SweepTintedIcons();
+        ScanTrayImages(tray, 0, false, false, false, false, false, 1, slowDue);
+        return;
+    }
+
+    if (g_tintedIcons.empty()) return;
     std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
     for (const auto& state : snapshot) {
         if (g_nativeTrayMode != 1) break;
-        // The input-method glyph can change on any key press; the other
-        // tracked icons only change rarely, so refresh them every 4th tick.
-        if (!state->hotRefresh && (refreshTick % 4) != 0) continue;
+        if (!state->hotRefresh && !slowDue) continue;
         auto image = state->image.get();
         if (!image || !IsImageAttachedToTree(image)) continue;
         UpdateTintedIcon(image, 1, state->hotRefresh, state->kind);
@@ -1001,7 +1023,7 @@ void RefreshTintedIcons() {
 
 void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                     bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat,
-                    bool inLanguageBadge, int mode) {
+                    bool inLanguageBadge, int mode, bool refreshExisting) {
     if (depth > 25) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
@@ -1046,10 +1068,19 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
             } catch (...) {}
 
             if (auto image = framework.try_as<Image>()) {
+                const bool alreadyTracked = FindTintedIcon(image) != nullptr;
+                // A rebuilt icon is always picked up at once. Existing icons
+                // are re-rendered every pass during a full probe, every tick
+                // for the input-method glyph, and every 4th tick otherwise.
+                const bool refreshAllowed = !alreadyTracked || mode != 1 || refreshExisting;
                 if (nextLanguageBadge) {
-                    UpdateTintedIcon(image, mode, false, TintKind::LanguageBadge);
+                    if (refreshAllowed) {
+                        UpdateTintedIcon(image, mode, false, TintKind::LanguageBadge);
+                    }
                 } else if (!nextWeChat && (nextGlyphContent || nextEarTrumpet)) {
-                    UpdateTintedIcon(image, mode, nextGlyphContent);
+                    if (refreshAllowed || nextGlyphContent) {
+                        UpdateTintedIcon(image, mode, nextGlyphContent);
+                    }
                 }
             }
         }
@@ -1058,7 +1089,8 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) {
                 ScanTrayImages(child, depth + 1, nextIndicator, nextGlyphContent,
-                               nextEarTrumpet, nextWeChat, nextLanguageBadge, mode);
+                               nextEarTrumpet, nextWeChat, nextLanguageBadge, mode,
+                               refreshExisting);
             }
         }
     } catch (...) {}
@@ -1171,6 +1203,11 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     if (mode == 0) RestoreAllTintedIcons();
     UIElement tray = FindSystemTrayFrame(root, 0);
     if (!tray) tray = root;
+    if (mode != 0) {
+        g_trayRoot = winrt::make_weak(tray);
+    } else {
+        g_trayRoot = winrt::weak_ref<UIElement>{};
+    }
     RemoveUntrackedOverlays(tray);
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);

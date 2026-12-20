@@ -21,6 +21,7 @@
 
 namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
+constexpr wchar_t kShowTrayIconMessageName[] = L"TrayWhite.ShowTrayIcon.v1";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
 constexpr WPARAM kWhiteRefreshFlag = 0x100;
@@ -41,6 +42,8 @@ ULONGLONG g_lastApplyTick = 0;
 ULONGLONG g_lastIconRefreshTick = 0;
 HWND g_hwnd = nullptr;
 UINT g_taskbarCreatedMessage = 0;
+UINT g_showTrayIconMessage = 0;
+bool g_trayIconHidden = false;
 NOTIFYICONDATAW g_nid{};
 HICON g_adaptiveTrayIcon = nullptr;
 Mode g_trayIconMode = Mode::Auto;
@@ -150,6 +153,57 @@ void ToggleStartup() {
     if (SetStartup(enable) && WriteStartupPreference(enable)) {
         Log(enable ? L"Startup enabled." : L"Startup disabled.");
     }
+}
+
+bool ReadHiddenPreference() {
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    HKEY key{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TrayWhite", 0,
+            KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(key, L"TrayIconHidden", nullptr, nullptr,
+                reinterpret_cast<BYTE*>(&value), &size) != ERROR_SUCCESS ||
+            size != sizeof(value)) {
+            value = 0;
+        }
+        RegCloseKey(key);
+    }
+    return value != 0;
+}
+
+bool WriteHiddenPreference(bool hidden) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TrayWhite", 0, nullptr, 0,
+            KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    const DWORD value = hidden ? 1 : 0;
+    const LONG rc = RegSetValueExW(key, L"TrayIconHidden", 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
+bool AddTrayIcon() {
+    g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
+    lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
+    return Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+}
+
+// Running the EXE again (or the tray menu) brings the hidden icon back.
+void ShowTrayIcon() {
+    const bool wasHidden = g_trayIconHidden;
+    g_trayIconHidden = false;
+    WriteHiddenPreference(false);
+    AddTrayIcon();
+    if (wasHidden) Log(L"Tray icon shown.");
+}
+
+void HideTrayIcon() {
+    if (g_trayIconHidden) return;
+    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    g_trayIconHidden = true;
+    WriteHiddenPreference(true);
+    Log(L"Tray icon hidden; run the EXE again to show it.");
 }
 
 double Linear(double x) {
@@ -444,6 +498,7 @@ void ShowMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"黑色");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (IsStartupEnabled() ? MF_CHECKED : 0), 6, L"开机自启动");
+    AppendMenuW(menu, MF_STRING, 7, L"隐藏托盘图标");
     AppendMenuW(menu, MF_STRING, 4, L"退出");
     POINT point{};
     GetCursorPos(&point);
@@ -456,13 +511,16 @@ void ShowMenu(HWND hwnd) {
     if (cmd == 3) SetMode(Mode::Black);
     if (cmd == 4) DestroyWindow(hwnd);
     if (cmd == 6) ToggleStartup();
+    if (cmd == 7) HideTrayIcon();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_showTrayIconMessage && msg == g_showTrayIconMessage) {
+        ShowTrayIcon();
+        return 0;
+    }
     if (g_taskbarCreatedMessage && msg == g_taskbarCreatedMessage) {
-        g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
-        g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        if (!g_trayIconHidden) AddTrayIcon();
         // Explorer restarted: previous hooks and adapter state are gone.
         ReleaseExplorerHooks();
         ApplyMode(EffectiveMode());
@@ -472,6 +530,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         g_hwnd = hwnd;
         g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+        g_showTrayIconMessage = RegisterWindowMessageW(kShowTrayIconMessageName);
         g_nid = {};
         g_nid.cbSize = sizeof(g_nid);
         g_nid.hWnd = hwnd;
@@ -484,12 +543,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
-        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        g_trayIconHidden = ReadHiddenPreference();
+        if (!g_trayIconHidden) AddTrayIcon();
         SetTimer(hwnd, kTimer, 50, nullptr);
         SetStartup(ReadStartupPreference());
         std::wstringstream startup;
         startup << L"Started. PID=" << GetCurrentProcessId()
-                << L" mode=" << ModeName(g_mode) << L".";
+                << L" mode=" << ModeName(g_mode)
+                << (g_trayIconHidden ? L" trayHidden=1" : L"") << L".";
         Log(startup.str());
         return 0;
     }
@@ -535,6 +596,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\TrayWhite.SingleInstance.v1");
     if (!singleInstance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // Launching the EXE again brings its tray icon back if it was hidden.
+        const UINT showMessage = RegisterWindowMessageW(kShowTrayIconMessageName);
+        HWND existing = FindWindowW(kClass, nullptr);
+        if (showMessage && existing) {
+            DWORD_PTR result = 0;
+            SendMessageTimeoutW(existing, showMessage, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &result);
+        }
         CloseHandle(singleInstance);
         return 0;
     }
