@@ -44,6 +44,7 @@ HWND g_hwnd = nullptr;
 UINT g_taskbarCreatedMessage = 0;
 UINT g_showTrayIconMessage = 0;
 bool g_trayIconHidden = false;
+bool g_trayIconAdded = false;
 NOTIFYICONDATAW g_nid{};
 HICON g_adaptiveTrayIcon = nullptr;
 Mode g_trayIconMode = Mode::Auto;
@@ -186,7 +187,8 @@ bool AddTrayIcon() {
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
     lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
-    return Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+    g_trayIconAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+    return g_trayIconAdded;
 }
 
 // Running the EXE again (or the tray menu) brings the hidden icon back.
@@ -201,6 +203,7 @@ void ShowTrayIcon() {
 void HideTrayIcon() {
     if (g_trayIconHidden) return;
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    g_trayIconAdded = false;
     g_trayIconHidden = true;
     WriteHiddenPreference(true);
     Log(L"Tray icon hidden; run the EXE again to show it.");
@@ -560,6 +563,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_mode == Mode::Auto) UpdateAutoContrastMode(luminance);
         }
         ApplyModeIfNeeded();
+        // Shell_NotifyIcon can fail transiently while Explorer is busy (for
+        // example right after a forced restart); keep trying until it takes.
+        if (!g_trayIconHidden && !g_trayIconAdded && AddTrayIcon()) {
+            Log(L"Tray icon added.");
+        }
         return 0;
     }
     case WM_TRAY:
