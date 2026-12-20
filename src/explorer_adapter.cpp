@@ -1772,9 +1772,11 @@ bool ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         line << L"XAML Root acquisition failed: HRESULT=0x" << std::hex
              << static_cast<unsigned long>(error.code());
         Log(line.str());
+        return false;
     } catch (...) {
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
         Log(L"XAML Root acquisition failed with an unexpected exception.");
+        return false;
     }
     Log(secondary ? L"----- Secondary taskbar XAML probe end -----"
                   : L"----- Primary taskbar XAML probe end -----");
