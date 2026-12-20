@@ -1393,6 +1393,15 @@ void ApplyNativeTrayElementsRecursive(
 
             const std::wstring frameworkName(name.c_str());
 
+            // Apply the WeChat exclusion before any color operation on this
+            // node, not only before descending into its children.
+            if (ContainsInsensitive(accessibleName, L"wechat") ||
+                ContainsInsensitive(frameworkName, L"wechat") ||
+                accessibleName.find(L"微信") != std::wstring::npos ||
+                frameworkName.find(L"微信") != std::wstring::npos) {
+                nextWeChat = true;
+            }
+
             // Use the same stable XAML path used by the Windows 11 taskbar
             // inspection tools: LanguageInnerTextBlock > InnerTextBlock for
             // the main language indicator, and TextIconContent > ContainerGrid
@@ -1429,12 +1438,6 @@ void ApplyNativeTrayElementsRecursive(
                 }
             }
 
-            if (ContainsInsensitive(accessibleName, L"wechat") ||
-                ContainsInsensitive(frameworkName, L"wechat") ||
-                accessibleName.find(L"微信") != std::wstring::npos ||
-                frameworkName.find(L"微信") != std::wstring::npos) {
-                nextWeChat = true;
-            }
             if (!nextWeChat &&
                 (ContainsInsensitive(accessibleName, L"eartrumpet") ||
                  ContainsInsensitive(frameworkName, L"eartrumpet"))) {
