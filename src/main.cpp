@@ -23,6 +23,7 @@
 namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
 constexpr wchar_t kShowTrayIconMessageName[] = L"TrayWhite.ShowTrayIcon.v1";
+constexpr int kAppIconResource = 101;
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
 constexpr WPARAM kWhiteRefreshFlag = 0x100;
@@ -477,6 +478,33 @@ void ReleaseExplorerHooks() {
     g_explorerHooks.clear();
 }
 
+// Single-colour version of the app mark (the "duality split" tile): a disc
+// cut by an S-seam, the left half solid and the right half an open ring.
+// Sampled 4x4 per pixel so the 32px icon stays crisp when the shell draws it
+// at 16, 20 or 24 px.
+unsigned char TrayGlyphCoverage(int x, int y) {
+    constexpr int kSize = 32;
+    constexpr int kSuperSamples = 4;
+    const double center = kSize * 0.5;
+    const double radius = kSize * 0.365;
+    const double halfRing = kSize * 0.108 * 0.5;
+    const double amplitude = kSize * 0.085;
+    int hits = 0;
+    for (int sy = 0; sy < kSuperSamples; ++sy) {
+        const double py = y + (sy + 0.5) / kSuperSamples;
+        const double seamX = center + amplitude * std::sin((py - center) / radius * 1.42);
+        for (int sx = 0; sx < kSuperSamples; ++sx) {
+            const double px = x + (sx + 0.5) / kSuperSamples;
+            const double dist = std::hypot(px - center, py - center);
+            const bool ring = std::abs(dist - radius) <= halfRing;
+            const bool fill = px <= seamX && dist <= radius;
+            if (ring || fill) ++hits;
+        }
+    }
+    return static_cast<unsigned char>(
+        std::lround(255.0 * hits / (kSuperSamples * kSuperSamples)));
+}
+
 HICON CreateAdaptiveTrayIcon(double whiteLevel) {
     constexpr int kSize = 32;
     HDC screen = GetDC(nullptr);
@@ -500,27 +528,26 @@ HICON CreateAdaptiveTrayIcon(double whiteLevel) {
         return nullptr;
     }
     std::memset(pixels, 0, kSize * kSize * 4);
-    HGDIOBJ oldBitmap = SelectObject(memory, colorBitmap);
-    SetBkMode(memory, TRANSPARENT);
-    SetTextColor(memory, RGB(255, 255, 255));
-    HFONT font = CreateFontW(-23, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    HGDIOBJ oldFont = font ? SelectObject(memory, font) : nullptr;
-    RECT bounds{ 0, 0, kSize, kSize };
-    DrawTextW(memory, L"TW", -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    if (oldFont) SelectObject(memory, oldFont);
-    if (font) DeleteObject(font);
+
+    static unsigned char coverage[kSize * kSize];
+    static const bool coverageReady = [] {
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) {
+                coverage[y * kSize + x] = TrayGlyphCoverage(x, y);
+            }
+        }
+        return true;
+    }();
+    (void)coverageReady;
 
     const double clamped = whiteLevel < 0.0 ? 0.0 : (whiteLevel > 1.0 ? 1.0 : whiteLevel);
     const unsigned char level = static_cast<unsigned char>(std::lround(255.0 * clamped));
     auto* bgra = static_cast<unsigned char*>(pixels);
     for (int i = 0; i < kSize * kSize; ++i) {
-        const unsigned char coverage = (std::max)({ bgra[i * 4], bgra[i * 4 + 1], bgra[i * 4 + 2] });
         bgra[i * 4 + 0] = level;
         bgra[i * 4 + 1] = level;
         bgra[i * 4 + 2] = level;
-        bgra[i * 4 + 3] = coverage;
+        bgra[i * 4 + 3] = coverage[i];
     }
 
     HBITMAP maskBitmap = CreateBitmap(kSize, kSize, 1, 1, nullptr);
@@ -530,7 +557,6 @@ HICON CreateAdaptiveTrayIcon(double whiteLevel) {
     iconInfo.hbmColor = colorBitmap;
     HICON icon = (maskBitmap && colorBitmap) ? CreateIconIndirect(&iconInfo) : nullptr;
     if (maskBitmap) DeleteObject(maskBitmap);
-    SelectObject(memory, oldBitmap);
     DeleteObject(colorBitmap);
     DeleteDC(memory);
     ReleaseDC(nullptr, screen);
@@ -766,7 +792,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_iconFrom = initialWhite;
     g_iconTo = initialWhite;
     g_iconFading = false;
-    wc.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(kAppIconResource));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, L"TrayWhite",
