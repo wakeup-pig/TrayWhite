@@ -534,6 +534,7 @@ struct TintedIconState {
     uint64_t lastHash = 0;
     int lastWidth = 0;
     int lastHeight = 0;
+    int lastCovered = 0;
     bool pending = false;
     bool whiteShown = false;
     bool zeroLogged = false;
@@ -817,16 +818,18 @@ winrt::fire_and_forget RenderTintedIconAsync(
         tinted.Invalidate();
 
         if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        const bool shouldLog = !wasShown || static_cast<int>(covered) != state->lastCovered;
         overlay.Source(tinted);
         overlay.Visibility(Visibility::Visible);
         image.Opacity(0.0);
         state->lastHash = hash;
         state->lastWidth = pixelWidth;
         state->lastHeight = pixelHeight;
+        state->lastCovered = static_cast<int>(covered);
         state->whiteShown = true;
         state->readyMode = 1;
         finish(true);
-        {
+        if (shouldLog) {
             std::wstringstream line;
             line << L"Tray icon tint " << (wasShown ? L"updated: " : L"applied: ")
                  << pixelWidth << L"x" << pixelHeight << L" pixels, covered=" << covered
