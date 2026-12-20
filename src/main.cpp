@@ -29,9 +29,12 @@ constexpr WPARAM kWhiteRefreshFlag = 0x100;
 // when the decision changes or on this slow heartbeat (to pick up tray icons
 // that appeared or were rebuilt since the last pass).
 constexpr ULONGLONG kRefreshIntervalMs = 3000;
-// While icons are tinted white, re-render the tracked tray glyphs a few times
-// a second so in-place glyph changes (input method 中/英/A) show up promptly.
-constexpr ULONGLONG kWhiteIconRefreshMs = 250;
+// While icons are tinted, re-render the tracked tray glyphs a few times a
+// second so in-place glyph changes (input method 中/英/A, disabled × icon)
+// and rebuilt text elements are picked up promptly in both colour modes.
+constexpr ULONGLONG kIconRefreshMs = 250;
+// Colour transitions (white ↔ black) ease over this duration.
+constexpr ULONGLONG kColorFadeMs = 260;
 
 enum class Mode { Auto, White, Black };
 Mode g_mode = Mode::Auto;
@@ -47,7 +50,12 @@ bool g_trayIconHidden = false;
 bool g_trayIconAdded = false;
 NOTIFYICONDATAW g_nid{};
 HICON g_adaptiveTrayIcon = nullptr;
-Mode g_trayIconMode = Mode::Auto;
+// Own tray icon colour fade (0 = black glyph, 1 = white glyph).
+double g_iconWhite = 1.0;
+double g_iconFrom = 1.0;
+double g_iconTo = 1.0;
+ULONGLONG g_iconFadeStart = 0;
+bool g_iconFading = false;
 
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
@@ -213,8 +221,12 @@ double Linear(double x) {
     return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
 }
 
-// Median luminance of the pixels behind the taskbar window. Sampling only
-// the shell taskbar rectangle keeps this cheap (15 pixels, 20 times/second).
+// Median luminance of the pixels behind the tray region of the taskbar.
+// Sampling only the tray area (right end) matters because the taskbar can be
+// translucent or cover a colourful wallpaper: the left/middle of the bar can
+// differ from what sits behind the tray icons. A dense grid with a median
+// makes the decision robust against glyphs, hover highlights and the IME
+// indicator boxes that occasionally cover a few pixels.
 double SampleTaskbarLuma() {
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!taskbar || !IsWindowVisible(taskbar)) return -1.0;
@@ -226,12 +238,13 @@ double SampleTaskbarLuma() {
 
     HDC dc = GetDC(nullptr);
     if (!dc) return -1.0;
-    constexpr int xParts[] = { 10, 30, 50, 70, 90 };
-    constexpr int yParts[] = { 25, 50, 75 };
-    double values[15]{};
+    constexpr int xPercents[] = { 80, 82, 84, 86, 88, 90, 92, 94 };
+    constexpr int yPercents[] = { 12, 24, 36, 48, 60, 72, 84 };
+    double values[sizeof(xPercents) / sizeof(xPercents[0]) *
+                  sizeof(yPercents) / sizeof(yPercents[0])]{};
     int count = 0;
-    for (int yp : yParts) {
-        for (int xp : xParts) {
+    for (int yp : yPercents) {
+        for (int xp : xPercents) {
             const int x = rect.left + (width * xp) / 100;
             const int y = rect.top + (height * yp) / 100;
             const COLORREF pixel = GetPixel(dc, x, y);
@@ -242,16 +255,19 @@ double SampleTaskbarLuma() {
         }
     }
     ReleaseDC(nullptr, dc);
-    if (count < 5) return -1.0;
+    if (count < 8) return -1.0;
     std::sort(values, values + count);
     return values[count / 2];
 }
 
-// Hysteresis with two consecutive confirming samples: a single bright frame
+// Hysteresis with consecutive confirming samples: a single bright frame
 // cannot flip the tray colour, and noise near the threshold cannot chatter.
+// Three samples (150 ms at the 50 ms timer) must agree before switching;
+// together with the hysteresis band this keeps colour changes calm.
 void UpdateAutoContrastMode(double luminance) {
     constexpr double kSwitchToBlack = 0.44;
     constexpr double kSwitchToWhite = 0.36;
+    constexpr unsigned kConfirmSamples = 3;
     static Mode pendingMode = Mode::Auto;
     static unsigned pendingSamples = 0;
 
@@ -274,7 +290,7 @@ void UpdateAutoContrastMode(double luminance) {
         pendingSamples = 1;
         return;
     }
-    if (++pendingSamples >= 2) {
+    if (++pendingSamples >= kConfirmSamples) {
         g_autoContrastMode = target;
         pendingMode = Mode::Auto;
         pendingSamples = 0;
@@ -393,7 +409,7 @@ void ReleaseExplorerHooks() {
     g_explorerHooks.clear();
 }
 
-HICON CreateAdaptiveTrayIcon(Mode mode) {
+HICON CreateAdaptiveTrayIcon(double whiteLevel) {
     constexpr int kSize = 32;
     HDC screen = GetDC(nullptr);
     if (!screen) return nullptr;
@@ -428,13 +444,14 @@ HICON CreateAdaptiveTrayIcon(Mode mode) {
     if (oldFont) SelectObject(memory, oldFont);
     if (font) DeleteObject(font);
 
-    const bool white = mode != Mode::Black;
+    const double clamped = whiteLevel < 0.0 ? 0.0 : (whiteLevel > 1.0 ? 1.0 : whiteLevel);
+    const unsigned char level = static_cast<unsigned char>(std::lround(255.0 * clamped));
     auto* bgra = static_cast<unsigned char*>(pixels);
     for (int i = 0; i < kSize * kSize; ++i) {
         const unsigned char coverage = (std::max)({ bgra[i * 4], bgra[i * 4 + 1], bgra[i * 4 + 2] });
-        bgra[i * 4 + 0] = white ? 255 : 0;
-        bgra[i * 4 + 1] = white ? 255 : 0;
-        bgra[i * 4 + 2] = white ? 255 : 0;
+        bgra[i * 4 + 0] = level;
+        bgra[i * 4 + 1] = level;
+        bgra[i * 4 + 2] = level;
         bgra[i * 4 + 3] = coverage;
     }
 
@@ -452,19 +469,57 @@ HICON CreateAdaptiveTrayIcon(Mode mode) {
     return icon;
 }
 
-void UpdateAdaptiveTrayIcon(Mode mode) {
-    if (mode == g_trayIconMode && g_adaptiveTrayIcon) return;
-    HICON next = CreateAdaptiveTrayIcon(mode);
+void SwapAdaptiveTrayIcon(double whiteLevel) {
+    HICON next = CreateAdaptiveTrayIcon(whiteLevel);
     if (!next) return;
     HICON previous = g_adaptiveTrayIcon;
     g_adaptiveTrayIcon = next;
-    g_trayIconMode = mode;
-    if (g_hwnd) {
+    g_iconWhite = whiteLevel < 0.0 ? 0.0 : (whiteLevel > 1.0 ? 1.0 : whiteLevel);
+    if (g_hwnd && g_trayIconAdded) {
         g_nid.hIcon = next;
         g_nid.uFlags = NIF_ICON;
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     }
     if (previous) DestroyIcon(previous);
+}
+
+void UpdateAdaptiveTrayIcon(Mode mode) {
+    const double target = mode == Mode::Black ? 0.0 : 1.0;
+    if (!g_adaptiveTrayIcon) {
+        SwapAdaptiveTrayIcon(target);
+        g_iconFrom = target;
+        g_iconTo = target;
+        g_iconFading = false;
+        return;
+    }
+    if (g_iconFading && g_iconTo == target) return;
+    if (!g_iconFading && g_iconWhite == target) {
+        g_iconTo = target;
+        return;
+    }
+    // Ease the own TW icon from the currently shown level to the new colour.
+    g_iconFrom = g_iconWhite;
+    g_iconTo = target;
+    g_iconFadeStart = GetTickCount64();
+    g_iconFading = g_iconFrom != g_iconTo;
+}
+
+// Driven by the 50 ms timer: advances the own tray icon's colour fade in a
+// few eased steps (the icon is only 16 px, so this reads as a smooth fade).
+void AdvanceAdaptiveTrayIcon() {
+    if (!g_iconFading) return;
+    const ULONGLONG elapsed = GetTickCount64() - g_iconFadeStart;
+    double p = static_cast<double>(elapsed) / static_cast<double>(kColorFadeMs);
+    p = p < 0.0 ? 0.0 : (p > 1.0 ? 1.0 : p);
+    const double eased = p < 0.5 ? 4.0 * p * p * p : 1.0 - std::pow(-2.0 * p + 2.0, 3.0) / 2.0;
+    double level = g_iconFrom + (g_iconTo - g_iconFrom) * eased;
+    if (p >= 1.0) {
+        level = g_iconTo;
+        g_iconFading = false;
+    }
+    if (std::abs(level - g_iconWhite) >= 0.004 || p >= 1.0) {
+        SwapAdaptiveTrayIcon(level);
+    }
 }
 
 void ApplyMode(Mode mode) {
@@ -482,7 +537,7 @@ void ApplyModeIfNeeded() {
         g_lastIconRefreshTick = now;
         return;
     }
-    if (effective == Mode::White && now - g_lastIconRefreshTick >= kWhiteIconRefreshMs) {
+    if (now - g_lastIconRefreshTick >= kIconRefreshMs) {
         g_lastIconRefreshTick = now;
         SendExplorerIconRefresh();
     }
@@ -541,8 +596,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         g_nid.uCallbackMessage = WM_TRAY;
         if (!g_adaptiveTrayIcon) {
-            g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(g_autoContrastMode);
-            g_trayIconMode = g_autoContrastMode;
+            const double initialWhite = g_autoContrastMode == Mode::Black ? 0.0 : 1.0;
+            g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(initialWhite);
+            g_iconWhite = initialWhite;
+            g_iconFrom = initialWhite;
+            g_iconTo = initialWhite;
+            g_iconFading = false;
         }
         g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
         lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
@@ -563,6 +622,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_mode == Mode::Auto) UpdateAutoContrastMode(luminance);
         }
         ApplyModeIfNeeded();
+        AdvanceAdaptiveTrayIcon();
         // Shell_NotifyIcon can fail transiently while Explorer is busy (for
         // example right after a forced restart); keep trying until it takes.
         if (!g_trayIconHidden && !g_trayIconAdded && AddTrayIcon()) {
@@ -586,6 +646,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         Log(L"Exit requested; restoring taskbar and tray icon colours.");
+        g_iconFading = false;
         ProbeAllTaskbarXaml(0);
         ReleaseExplorerHooks();
         KillTimer(hwnd, kTimer);
@@ -622,8 +683,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wc.hInstance = instance;
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(g_autoContrastMode);
-    g_trayIconMode = g_autoContrastMode;
+    const double initialWhite = g_autoContrastMode == Mode::Black ? 0.0 : 1.0;
+    g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(initialWhite);
+    g_iconWhite = initialWhite;
+    g_iconFrom = initialWhite;
+    g_iconTo = initialWhite;
+    g_iconFading = false;
     wc.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
 

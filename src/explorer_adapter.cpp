@@ -1,9 +1,10 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <objbase.h>
 #include <unknwn.h>
 #include <winver.h>
 #include <cstdint>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cwctype>
@@ -29,6 +30,8 @@ struct __declspec(uuid("905A0FEF-BC53-11DF-8C49-001E4FC686DA")) ITrayWhiteBuffer
     virtual HRESULT STDMETHODCALLTYPE Buffer(BYTE** value) = 0;
 };
 
+using winrt::Windows::Foundation::IInspectable;
+using winrt::Windows::UI::Xaml::DispatcherTimer;
 using winrt::Windows::UI::Xaml::FrameworkElement;
 using winrt::Windows::UI::Xaml::DependencyObject;
 using winrt::Windows::UI::Xaml::DependencyProperty;
@@ -60,8 +63,62 @@ struct SavedForeground {
     Brush original{ nullptr };
 };
 std::vector<SavedForeground> g_savedForegrounds;
+SolidColorBrush g_textBrush{ nullptr };
+double g_textVisual = 0.0;  // 0 = black, 1 = white (animated for every text icon)
+double g_textFrom = 0.0;
+double g_textTo = 0.0;
+ULONGLONG g_textFadeStart = 0;
+bool g_textFadeActive = false;
 
-int g_nativeTrayMode = 2;  // 0 = restore, 1 = white, 2 = black
+void UpdateTextBrushColor() {
+    if (!g_textBrush) return;
+    const BYTE level = static_cast<BYTE>(std::lround(255.0 * Clamp01(g_textVisual)));
+    g_textBrush.Color(winrt::Windows::UI::Color{ 255, level, level, level });
+}
+
+bool HasSavedForeground(const TextBlock& element);
+
+void ApplySavedTextForeground(const TextBlock& text, int mode) {
+    if (mode == 0) {
+        for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
+            auto saved = it->element.get();
+            if (!saved) {
+                it = g_savedForegrounds.erase(it);
+                continue;
+            }
+            if (winrt::get_abi(saved) == winrt::get_abi(text)) {
+                saved.Foreground(it->original);
+                it = g_savedForegrounds.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return;
+    }
+
+    if (!HasSavedForeground(text)) {
+        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
+    }
+    if (!g_textBrush) {
+        g_textBrush = SolidColorBrush(winrt::Windows::UI::Color{ 255, 255, 255, 255 });
+    }
+    UpdateTextBrushColor();
+    auto current = text.Foreground().try_as<SolidColorBrush>();
+    if (!current || winrt::get_abi(current) != winrt::get_abi(g_textBrush)) {
+        text.Foreground(g_textBrush);
+    }
+}
+int g_lastVisualMode = 0;  // mode whose colour is currently displayed
+constexpr ULONGLONG kFadeDurationMs = 260;
+
+double Clamp01(double value) {
+    return value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
+}
+
+double EaseInOutCubic(double t) {
+    t = Clamp01(t);
+    return t < 0.5 ? 4.0 * t * t * t : 1.0 - std::pow(-2.0 * t + 2.0, 3.0) / 2.0;
+}
 
 void Log(const std::wstring& message) {
     wchar_t localAppData[MAX_PATH]{};
@@ -405,38 +462,6 @@ bool HasSavedForeground(const TextBlock& element) {
     return false;
 }
 
-void ApplySavedTextForeground(const TextBlock& text, int mode) {
-    if (mode == 0) {
-        for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
-            auto saved = it->element.get();
-            if (!saved) {
-                it = g_savedForegrounds.erase(it);
-                continue;
-            }
-            if (winrt::get_abi(saved) == winrt::get_abi(text)) {
-                saved.Foreground(it->original);
-                it = g_savedForegrounds.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        return;
-    }
-
-    if (!HasSavedForeground(text)) {
-        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
-    }
-    const winrt::Windows::UI::Color color = mode == 1
-        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
-        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-    auto current = text.Foreground().try_as<SolidColorBrush>();
-    if (!current || current.Color().A != color.A ||
-        current.Color().R != color.R || current.Color().G != color.G ||
-        current.Color().B != color.B) {
-        text.Foreground(SolidColorBrush(color));
-    }
-}
-
 void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int mode) {
     if (depth > 28 || changed >= 32) return;
     try {
@@ -507,18 +532,25 @@ void ApplyNativeTrayElementsRecursive(
             const auto className = winrt::get_class_name(framework);
             const std::wstring classText(className.c_str());
             const std::wstring frameworkName(framework.Name().c_str());
-            if (frameworkName == L"ControlCenterButton") nextControlCenter = true;
-            if (classText.find(L"LanguageTextIconContent") != std::wstring::npos ||
-                frameworkName == L"LanguageInnerTextBlock") {
-                nextLanguageText = true;
-            }
-            if (classText == L"SystemTray.ChevronIconView") nextChevron = true;
-
             std::wstring accessibleName;
             try {
                 accessibleName = winrt::Windows::UI::Xaml::Automation::
                     AutomationProperties::GetName(framework).c_str();
             } catch (...) {}
+            if (frameworkName == L"ControlCenterButton") nextControlCenter = true;
+            if (classText.find(L"LanguageTextIconContent") != std::wstring::npos ||
+                frameworkName == L"LanguageInnerTextBlock") {
+                nextLanguageText = true;
+            }
+            // Every input-indicator IconView (language glyph, mode glyph, and
+            // the disabled "×" glyph shown while a flyout like Quick Settings
+            // has focus) lives under one accessible name; tint all of its text
+            // regardless of which inner content class Windows chose.
+            if (classText == L"SystemTray.IconView" &&
+                accessibleName.find(L"任务栏输入指示") != std::wstring::npos) {
+                nextLanguageText = true;
+            }
+            if (classText == L"SystemTray.ChevronIconView") nextChevron = true;
             if (ContainsInsensitive(accessibleName, L"wechat") ||
                 ContainsInsensitive(frameworkName, L"wechat") ||
                 accessibleName.find(L"微信") != std::wstring::npos ||
@@ -598,10 +630,12 @@ bool GetBufferBytes(const winrt::Windows::Storage::Streams::IBuffer& buffer, BYT
 }
 
 enum class TintKind { Silhouette, LanguageBadge };
+enum class FadeKind { None, Silhouette, BadgeCrossfade };
 
 struct TintedIconState {
     winrt::weak_ref<Image> image;
     winrt::weak_ref<Image> overlay;
+    winrt::weak_ref<Image> fadeOverlay;
     winrt::weak_ref<Panel> host;
     winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
     double originalOpacityValue = 1.0;
@@ -617,6 +651,13 @@ struct TintedIconState {
     bool whiteShown = false;
     bool zeroLogged = false;
     bool hotRefresh = false;
+    bool everShown = false;
+    double visualWhite = 0.0;
+    bool fadeActive = false;
+    FadeKind fadeKind = FadeKind::None;
+    double fadeFrom = 0.0;
+    double fadeTo = 0.0;
+    ULONGLONG fadeStart = 0;
 };
 
 std::wstring g_lastTraySummary;
@@ -626,6 +667,17 @@ std::vector<std::shared_ptr<TintedIconState>> g_tintedIcons;
 // can rescan for icons Explorer rebuilt (e.g. when the input method changes)
 // without waiting for the next full probe.
 winrt::weak_ref<UIElement> g_trayRoot;
+
+// Colour transitions run on a DispatcherTimer owned by Explorer's UI thread.
+// It only runs for the few hundred milliseconds a fade takes and is stopped
+// again once every text/icon has settled, so idle cost stays at the refresh tick.
+DispatcherTimer g_animTimer{ nullptr };
+winrt::event_token g_animTimerToken{};
+bool g_animTimerRunning = false;
+
+void OnAnimationTick();
+void EnsureAnimTimer();
+void StopAnimTimer();
 
 std::shared_ptr<TintedIconState> FindTintedIcon(const Image& image) {
     const auto identity = winrt::get_abi(image);
@@ -648,7 +700,26 @@ void RestoreIconOpacity(const std::shared_ptr<TintedIconState>& state) {
     } catch (...) {}
 }
 
+void RemoveFadeOverlay(const std::shared_ptr<TintedIconState>& state) {
+    if (auto fade = state->fadeOverlay.get()) {
+        try {
+            auto parent = VisualTreeHelper::GetParent(fade).try_as<Panel>();
+            if (parent) {
+                auto children = parent.Children();
+                for (uint32_t index = 0; index < children.Size(); ++index) {
+                    if (children.GetAt(index) == fade) {
+                        children.RemoveAt(index);
+                        break;
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+    state->fadeOverlay = nullptr;
+}
+
 void DetachOverlay(const std::shared_ptr<TintedIconState>& state) {
+    RemoveFadeOverlay(state);
     auto overlay = state->overlay.get();
     if (!overlay) return;
     try {
@@ -667,27 +738,59 @@ void DetachOverlay(const std::shared_ptr<TintedIconState>& state) {
     state->overlay = nullptr;
 }
 
-void RestoreTintedIcon(const std::shared_ptr<TintedIconState>& state) {
-    // Show the original before removing the overlay: never a blank frame.
+void ResetStateVisuals(const std::shared_ptr<TintedIconState>& state) {
     RestoreIconOpacity(state);
+    RemoveFadeOverlay(state);
     if (auto overlay = state->overlay.get()) {
         try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
     }
-    DetachOverlay(state);
     state->whiteShown = false;
     state->readyMode = 0;
     state->pending = false;
+    state->fadeActive = false;
+    state->fadeKind = FadeKind::None;
+    state->visualWhite = 0.0;
+    state->everShown = false;
+    state->lastHash = 0;
     ++state->generation;
 }
 
+void RestoreTintedIcon(const std::shared_ptr<TintedIconState>& state) {
+    // Show the original before removing the overlay: never a blank frame.
+    ResetStateVisuals(state);
+    DetachOverlay(state);
+}
+
+void StopAnimTimer() {
+    if (g_animTimer && g_animTimerRunning) {
+        try { g_animTimer.Stop(); } catch (...) {}
+    }
+    g_animTimerRunning = false;
+}
+
+void EnsureAnimTimer() {
+    try {
+        if (!g_animTimer) {
+            g_animTimer = DispatcherTimer();
+            g_animTimer.Interval(winrt::Windows::Foundation::TimeSpan(std::chrono::milliseconds(15)));
+            g_animTimerToken = g_animTimer.Tick([](const IInspectable&, const IInspectable&) {
+                OnAnimationTick();
+            });
+        }
+        if (!g_animTimerRunning) {
+            g_animTimer.Start();
+            g_animTimerRunning = true;
+        }
+    } catch (...) {
+        g_animTimerRunning = false;
+    }
+}
+
 void RestoreAllTintedIcons() {
+    StopAnimTimer();
     for (auto& state : g_tintedIcons) {
-        RestoreIconOpacity(state);
+        ResetStateVisuals(state);
         DetachOverlay(state);
-        state->whiteShown = false;
-        state->readyMode = 0;
-        state->pending = false;
-        ++state->generation;
     }
     g_tintedIcons.clear();
 }
@@ -721,6 +824,31 @@ std::wstring DescribeVisualAncestors(const DependencyObject& start, int levels) 
         } catch (...) { break; }
     }
     return out.str();
+}
+
+// Copies every layout property of a tray Image onto an overlay sibling so the
+// overlay lines up exactly with the element it replaces (or fades against it).
+void ConfigureOverlayLike(Image& overlay, const Image& image) {
+    overlay.IsHitTestVisible(false);
+    overlay.Stretch(image.Stretch());
+    overlay.Width(image.Width());
+    overlay.Height(image.Height());
+    overlay.MinWidth(image.MinWidth());
+    overlay.MaxWidth(image.MaxWidth());
+    overlay.MinHeight(image.MinHeight());
+    overlay.MaxHeight(image.MaxHeight());
+    overlay.Margin(image.Margin());
+    overlay.HorizontalAlignment(image.HorizontalAlignment());
+    overlay.VerticalAlignment(image.VerticalAlignment());
+    overlay.FlowDirection(image.FlowDirection());
+    overlay.UseLayoutRounding(image.UseLayoutRounding());
+    overlay.Clip(image.Clip());
+    overlay.RenderTransform(image.RenderTransform());
+    overlay.RenderTransformOrigin(image.RenderTransformOrigin());
+    Grid::SetRow(overlay, Grid::GetRow(image));
+    Grid::SetColumn(overlay, Grid::GetColumn(image));
+    Grid::SetRowSpan(overlay, Grid::GetRowSpan(image));
+    Grid::SetColumnSpan(overlay, Grid::GetColumnSpan(image));
 }
 
 std::shared_ptr<TintedIconState> CreateTintedIconState(
@@ -774,32 +902,162 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(
     try {
         overlay.Name(L"TrayWhiteImageTintOverlay");
     } catch (...) {}
-    overlay.IsHitTestVisible(false);
-    overlay.Stretch(image.Stretch());
-    overlay.Width(image.Width());
-    overlay.Height(image.Height());
-    overlay.MinWidth(image.MinWidth());
-    overlay.MaxWidth(image.MaxWidth());
-    overlay.MinHeight(image.MinHeight());
-    overlay.MaxHeight(image.MaxHeight());
-    overlay.Margin(image.Margin());
-    overlay.HorizontalAlignment(image.HorizontalAlignment());
-    overlay.VerticalAlignment(image.VerticalAlignment());
-    overlay.FlowDirection(image.FlowDirection());
-    overlay.UseLayoutRounding(image.UseLayoutRounding());
-    overlay.Clip(image.Clip());
+    ConfigureOverlayLike(overlay, image);
     overlay.Opacity(state->originalOpacityValue);
-    overlay.RenderTransform(image.RenderTransform());
-    overlay.RenderTransformOrigin(image.RenderTransformOrigin());
     overlay.Visibility(Visibility::Collapsed);
-    Grid::SetRow(overlay, Grid::GetRow(image));
-    Grid::SetColumn(overlay, Grid::GetColumn(image));
-    Grid::SetRowSpan(overlay, Grid::GetRowSpan(image));
-    Grid::SetColumnSpan(overlay, Grid::GetColumnSpan(image));
     children.InsertAt(index + 1, overlay);
     state->overlay = winrt::make_weak(overlay);
     Log(L"Tray image tint overlay created for: " + DescribeVisualAncestors(image, 7));
     return state;
+}
+
+// silhouette icons crossfade between Explorer's original dark glyph (weight
+// 1 - visualWhite) and the white overlay glyph (weight visualWhite).
+void ApplySilhouetteFrame(const std::shared_ptr<TintedIconState>& state, double white) {
+    auto image = state->image.get();
+    if (!image) return;
+    auto overlay = state->overlay.get();
+    const double base = state->originalOpacityValue;
+    const double w = Clamp01(white);
+    state->visualWhite = w;
+    if (w > 0.0005 && overlay && state->everShown && overlay.Source()) {
+        try {
+            if (overlay.Visibility() != Visibility::Visible) overlay.Visibility(Visibility::Visible);
+            overlay.Opacity(base * w);
+        } catch (...) {}
+        try { image.Opacity(base * (1.0 - w)); } catch (...) {}
+    } else {
+        if (overlay) {
+            try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
+        }
+        RestoreIconOpacity(state);
+    }
+}
+
+void StartSilhouetteFade(const std::shared_ptr<TintedIconState>& state, double to) {
+    const double target = Clamp01(to);
+    state->fadeKind = FadeKind::Silhouette;
+    state->fadeFrom = state->visualWhite;
+    state->fadeTo = target;
+    state->fadeStart = GetTickCount64();
+    state->fadeActive = std::abs(target - state->visualWhite) > 0.001;
+    if (!state->fadeActive) {
+        ApplySilhouetteFrame(state, target);
+        state->whiteShown = target >= 0.5;
+        state->readyMode = target >= 0.5 ? 1 : 0;
+        return;
+    }
+    EnsureAnimTimer();
+}
+
+// Creates a temporary sibling above the main overlay holding the previous
+// badge bitmap, so the old and new two-tone badges can crossfade.
+bool StartBadgeCrossfade(const std::shared_ptr<TintedIconState>& state,
+                         const winrt::Windows::UI::Xaml::Media::ImageSource& oldSource) {
+    auto overlay = state->overlay.get();
+    auto host = state->host.get();
+    if (!overlay || !host || !oldSource) return false;
+    RemoveFadeOverlay(state);
+    Image fade{ nullptr };
+    try {
+        fade.Name(L"TrayWhiteImageTintFade");
+        ConfigureOverlayLike(fade, overlay);
+        fade.Source(oldSource);
+        const double base = state->originalOpacityValue;
+        const double current = overlay.Opacity();
+        fade.Opacity(current > 0.01 ? current : base);
+        fade.Visibility(Visibility::Visible);
+        auto children = host.Children();
+        uint32_t insertAt = children.Size();
+        for (uint32_t i = 0; i < children.Size(); ++i) {
+            if (children.GetAt(i) == overlay) {
+                insertAt = i + 1;
+                break;
+            }
+        }
+        children.InsertAt(insertAt, fade);
+        state->fadeOverlay = winrt::make_weak(fade);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void FinishBadgeFade(const std::shared_ptr<TintedIconState>& state) {
+    if (auto overlay = state->overlay.get()) {
+        try { overlay.Opacity(state->originalOpacityValue); } catch (...) {}
+    }
+    RemoveFadeOverlay(state);
+    if (state->fadeKind == FadeKind::BadgeCrossfade) {
+        state->fadeActive = false;
+        state->fadeKind = FadeKind::None;
+    }
+}
+
+// One tick of the colour transition: eased interpolation for every text
+// element (via the shared brush), silhouette overlay and badge crossfade.
+void OnAnimationTick() {
+    try {
+        const ULONGLONG now = GetTickCount64();
+        bool any = false;
+
+        if (g_textFadeActive) {
+            const double p = Clamp01(static_cast<double>(now - g_textFadeStart) /
+                                     static_cast<double>(kFadeDurationMs));
+            g_textVisual = g_textFrom + (g_textTo - g_textFrom) * EaseInOutCubic(p);
+            if (p >= 1.0) {
+                g_textVisual = g_textTo;
+                g_textFadeActive = false;
+            }
+            UpdateTextBrushColor();
+            if (g_textFadeActive) any = true;
+        }
+
+        std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
+        for (const auto& state : snapshot) {
+            if (!state->fadeActive) continue;
+            const double p = Clamp01(static_cast<double>(now - state->fadeStart) /
+                                     static_cast<double>(kFadeDurationMs));
+            const double eased = EaseInOutCubic(p);
+            if (state->fadeKind == FadeKind::Silhouette) {
+                const double w = state->fadeFrom + (state->fadeTo - state->fadeFrom) * eased;
+                ApplySilhouetteFrame(state, w);
+                if (p >= 1.0) {
+                    const double to = state->fadeTo;
+                    state->fadeActive = false;
+                    state->fadeKind = FadeKind::None;
+                    state->visualWhite = to;
+                    if (to >= 0.5) {
+                        state->whiteShown = true;
+                        state->readyMode = 1;
+                        ApplySilhouetteFrame(state, 1.0);
+                    } else {
+                        state->whiteShown = false;
+                        state->readyMode = 0;
+                        state->lastHash = 0;
+                        ApplySilhouetteFrame(state, 0.0);
+                    }
+                } else {
+                    any = true;
+                }
+            } else if (state->fadeKind == FadeKind::BadgeCrossfade) {
+                auto overlay = state->overlay.get();
+                auto fade = state->fadeOverlay.get();
+                const double base = state->originalOpacityValue;
+                if (overlay) overlay.Opacity(base * eased);
+                if (fade) fade.Opacity(base * (1.0 - eased));
+                if (p >= 1.0) {
+                    if (overlay) overlay.Opacity(base);
+                    RemoveFadeOverlay(state);
+                    state->fadeActive = false;
+                    state->fadeKind = FadeKind::None;
+                } else {
+                    any = true;
+                }
+            }
+        }
+        if (!any && !g_textFadeActive) StopAnimTimer();
+    } catch (...) {}
 }
 
 winrt::fire_and_forget RenderTintedIconAsync(
@@ -898,9 +1156,15 @@ winrt::fire_and_forget RenderTintedIconAsync(
 
         if (wasShown && hash == state->lastHash &&
             pixelWidth == state->lastWidth && pixelHeight == state->lastHeight) {
-            // Same glyph as before: leave the existing overlay untouched.
+            // Same glyph as before: leave the existing bitmap untouched.
             if (overlay.Visibility() != Visibility::Visible) overlay.Visibility(Visibility::Visible);
-            image.Opacity(0.0);
+            if (state->kind == TintKind::LanguageBadge) {
+                if (!state->fadeActive) overlay.Opacity(state->originalOpacityValue);
+                image.Opacity(0.0);
+            } else {
+                state->visualWhite = 1.0;
+                ApplySilhouetteFrame(state, 1.0);
+            }
             finish(true);
             co_return;
         }
@@ -945,15 +1209,79 @@ winrt::fire_and_forget RenderTintedIconAsync(
 
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
         const bool shouldLog = !wasShown || static_cast<int>(covered) != state->lastCovered;
-        overlay.Source(tinted);
-        overlay.Visibility(Visibility::Visible);
-        image.Opacity(0.0);
-        state->lastHash = hash;
-        state->lastWidth = pixelWidth;
-        state->lastHeight = pixelHeight;
-        state->lastCovered = static_cast<int>(covered);
-        state->whiteShown = true;
-        state->readyMode = targetMode;
+        const double base = state->originalOpacityValue;
+
+        if (state->kind == TintKind::LanguageBadge) {
+            if (state->fadeActive && state->fadeKind == FadeKind::BadgeCrossfade) {
+                FinishBadgeFade(state);
+            }
+            const bool modeChanged = wasShown && state->readyMode != targetMode;
+            const auto oldSource = overlay.Source();
+            if (modeChanged && oldSource && StartBadgeCrossfade(state, oldSource)) {
+                overlay.Source(tinted);
+                overlay.Visibility(Visibility::Visible);
+                overlay.Opacity(0.0);
+                image.Opacity(0.0);
+                state->fadeKind = FadeKind::BadgeCrossfade;
+                state->fadeFrom = 0.0;
+                state->fadeTo = 1.0;
+                state->fadeStart = GetTickCount64();
+                state->fadeActive = true;
+                EnsureAnimTimer();
+            } else {
+                overlay.Source(tinted);
+                overlay.Visibility(Visibility::Visible);
+                overlay.Opacity(base);
+                image.Opacity(0.0);
+            }
+            state->lastHash = hash;
+            state->lastWidth = pixelWidth;
+            state->lastHeight = pixelHeight;
+            state->lastCovered = static_cast<int>(covered);
+            state->whiteShown = true;
+            state->readyMode = targetMode;
+            state->everShown = true;
+            state->visualWhite = targetMode == 1 ? 1.0 : 0.0;
+        } else if (!wasShown && state->everShown) {
+            // Returning from the dark rendition: fade the white glyph in over
+            // the original instead of snapping.
+            overlay.Source(tinted);
+            overlay.Visibility(Visibility::Visible);
+            overlay.Opacity(0.0);
+            image.Opacity(base);
+            state->whiteShown = true;
+            state->readyMode = 1;
+            state->visualWhite = 0.0;
+            state->lastHash = hash;
+            state->lastWidth = pixelWidth;
+            state->lastHeight = pixelHeight;
+            state->lastCovered = static_cast<int>(covered);
+            StartSilhouetteFade(state, 1.0);
+        } else if (wasShown) {
+            // In-place glyph change while already white: swap pixels at once.
+            overlay.Source(tinted);
+            overlay.Visibility(Visibility::Visible);
+            state->lastHash = hash;
+            state->lastWidth = pixelWidth;
+            state->lastHeight = pixelHeight;
+            state->lastCovered = static_cast<int>(covered);
+            state->visualWhite = 1.0;
+            ApplySilhouetteFrame(state, 1.0);
+        } else {
+            // First time this icon is tinted: show it straight away.
+            overlay.Source(tinted);
+            overlay.Visibility(Visibility::Visible);
+            overlay.Opacity(base);
+            image.Opacity(0.0);
+            state->lastHash = hash;
+            state->lastWidth = pixelWidth;
+            state->lastHeight = pixelHeight;
+            state->lastCovered = static_cast<int>(covered);
+            state->whiteShown = true;
+            state->readyMode = 1;
+            state->everShown = true;
+            state->visualWhite = 1.0;
+        }
         finish(true);
         if (shouldLog) {
             std::wstringstream line;
@@ -1022,16 +1350,41 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
     if (mode == 2 && state->kind == TintKind::Silhouette) {
         // Light background: the untouched original icon is already dark
         // enough; only the language badge needs an explicit dark re-render.
-        if (state->pending || state->whiteShown || state->readyMode != 0) {
+        if (state->pending) {
             ++state->generation;
+            state->pending = false;
         }
-        state->pending = false;
+        if (state->fadeActive) {
+            // Flip an in-flight fade back towards the dark rendition.
+            if (state->fadeKind == FadeKind::Silhouette && state->fadeTo > 0.5) {
+                state->fadeFrom = state->visualWhite;
+                state->fadeTo = 0.0;
+                state->fadeStart = GetTickCount64();
+                state->whiteShown = true;
+                state->readyMode = 1;
+            }
+            return;
+        }
         state->whiteShown = false;
         state->readyMode = 0;
         state->lastHash = 0;
+        state->visualWhite = 0.0;
         RestoreIconOpacity(state);
         if (auto overlay = state->overlay.get()) {
             try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
+        }
+        return;
+    }
+
+    if (mode == 1 && state->kind == TintKind::Silhouette && state->fadeActive) {
+        if (state->fadeKind == FadeKind::Silhouette && state->fadeTo < 0.5) {
+            // Flip an in-flight fade-out back towards white.
+            state->fadeFrom = state->visualWhite;
+            state->fadeTo = 1.0;
+            state->fadeStart = GetTickCount64();
+            state->whiteShown = true;
+            state->readyMode = 1;
+            EnsureAnimTimer();
         }
         return;
     }
@@ -1062,12 +1415,15 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                     bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat,
                     bool inLanguageBadge, int mode, bool refreshExisting = true);
 
-// Called on Explorer's UI thread by the lightweight white-mode refresh tick.
-// Re-renders the small set of tracked icons so that in-place glyph changes
-// (the input-method 中/英/A indicator, EarTrumpet state) are picked up
-// without waiting for the next full XAML scan.
+// Called on Explorer's UI thread by the lightweight refresh tick (active in
+// both colour modes). Re-renders the small set of tracked icons so in-place
+// glyph changes are picked up without waiting for the next full XAML scan,
+// and re-applies text colours so rebuilt text elements (IME switch, or the
+// disabled input-indicator glyph shown while a flyout is open) are tinted
+// within one tick.
 void RefreshTintedIcons() {
-    if (g_nativeTrayMode != 1) return;
+    const int mode = g_nativeTrayMode;
+    if (mode != 1 && mode != 2) return;
     static uint64_t refreshTick = 0;
     ++refreshTick;
     // The input-method glyph can change on any key press; the other tracked
@@ -1076,26 +1432,26 @@ void RefreshTintedIcons() {
 
     if (auto tray = g_trayRoot.get()) {
         // Switching the input method makes Explorer rebuild or swap the input
-        // indicator: a text glyph (e.g. Microsoft Pinyin 拼/中/英) or an image
-        // (WeChat input method 中/英/A plus its badge). Re-apply the text
-        // colours as well, remove overlays whose Image already left the tree,
-        // and rescan every tick so a rebuilt icon is tinted within one tick
-        // instead of staying dark until the next 3 s full probe.
+        // indicator: a text glyph (e.g. Microsoft Pinyin 拼/中/英 or the
+        // disabled × icon) or an image (WeChat input method 中/英/A plus its
+        // badge). Re-apply the text colours as well, remove overlays whose
+        // Image already left the tree, and rescan every tick so a rebuilt
+        // icon is tinted within one tick instead of waiting for the 3 s probe.
         int changed = 0;
-        ApplyNativeTrayElementsRecursive(tray, 0, 1, false, false, false, false, false, changed);
+        ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
         SweepTintedIcons();
-        ScanTrayImages(tray, 0, false, false, false, false, false, 1, slowDue);
+        ScanTrayImages(tray, 0, false, false, false, false, false, mode, slowDue);
         return;
     }
 
     if (g_tintedIcons.empty()) return;
     std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
     for (const auto& state : snapshot) {
-        if (g_nativeTrayMode != 1) break;
+        if (g_nativeTrayMode != mode) break;
         if (!state->hotRefresh && !slowDue) continue;
         auto image = state->image.get();
         if (!image || !IsImageAttachedToTree(image)) continue;
-        UpdateTintedIcon(image, 1, state->hotRefresh, state->kind);
+        UpdateTintedIcon(image, mode, state->hotRefresh, state->kind);
     }
 }
 
@@ -1112,7 +1468,8 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
         bool nextLanguageBadge = inLanguageBadge;
         if (framework) {
             const std::wstring frameworkName(framework.Name().c_str());
-            if (frameworkName == L"TrayWhiteImageTintOverlay") return;
+            if (frameworkName == L"TrayWhiteImageTintOverlay" ||
+                frameworkName == L"TrayWhiteImageTintFade") return;
             const auto className = winrt::get_class_name(framework);
             const std::wstring classText(className.c_str());
             // The language-slot logo (on this machine the WeChat input method
@@ -1150,7 +1507,7 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                 // A rebuilt icon is always picked up at once. Existing icons
                 // are re-rendered every pass during a full probe, every tick
                 // for the input-method glyph, and every 4th tick otherwise.
-                const bool refreshAllowed = !alreadyTracked || mode != 1 || refreshExisting;
+                const bool refreshAllowed = !alreadyTracked || refreshExisting;
                 if (nextLanguageBadge) {
                     if (refreshAllowed) {
                         UpdateTintedIcon(image, mode, false, TintKind::LanguageBadge);
@@ -1181,11 +1538,8 @@ void SweepTintedIcons() {
         if (!image || !IsImageAttachedToTree(image)) {
             // Explorer may drop an Image from the visual tree while the
             // object is still alive; never leave its overlay behind.
+            ResetStateVisuals(state);
             DetachOverlay(state);
-            state->whiteShown = false;
-            state->readyMode = 0;
-            state->pending = false;
-            ++state->generation;
             it = g_tintedIcons.erase(it);
         } else {
             ++it;
@@ -1201,6 +1555,8 @@ bool IsTrackedOverlay(const UIElement& element) {
     for (const auto& state : g_tintedIcons) {
         auto overlay = state->overlay.get();
         if (overlay && overlay == image) return true;
+        auto fade = state->fadeOverlay.get();
+        if (fade && fade == image) return true;
     }
     return false;
 }
@@ -1211,7 +1567,7 @@ void CollectUntrackedOverlays(const UIElement& element, int depth, std::vector<I
         auto framework = element.try_as<FrameworkElement>();
         if (framework) {
             const std::wstring name(framework.Name().c_str());
-            if (name == L"TrayWhiteImageTintOverlay") {
+            if (name == L"TrayWhiteImageTintOverlay" || name == L"TrayWhiteImageTintFade") {
                 if (!IsTrackedOverlay(element)) {
                     if (auto image = framework.try_as<Image>()) stale.push_back(image);
                 }
@@ -1241,7 +1597,8 @@ void RemoveUntrackedOverlays(const UIElement& root) {
                 auto sibling = children.GetAt(siblingIndex).try_as<Image>();
                 if (!sibling || sibling == overlay) continue;
                 const std::wstring siblingName(sibling.Name().c_str());
-                if (siblingName == L"TrayWhiteImageTintOverlay") continue;
+                if (siblingName == L"TrayWhiteImageTintOverlay" ||
+                    siblingName == L"TrayWhiteImageTintFade") continue;
                 try { sibling.ClearValue(UIElement::OpacityProperty()); } catch (...) {}
             }
             for (uint32_t index = 0; index < children.Size(); ++index) {
@@ -1278,7 +1635,58 @@ UIElement FindSystemTrayFrame(const UIElement& element, int depth) {
 }
 
 void ApplyNativeTrayElements(const UIElement& root, int mode) {
-    if (mode == 0) RestoreAllTintedIcons();
+    const ULONGLONG now = GetTickCount64();
+    if (mode == 0) {
+        StopAnimTimer();
+        g_textFadeActive = false;
+        g_textVisual = 0.0;
+        g_lastVisualMode = 0;
+        RestoreAllTintedIcons();
+    } else {
+        const double target = mode == 1 ? 1.0 : 0.0;
+        if (g_lastVisualMode != mode) {
+            if (g_lastVisualMode == 0) {
+                // First apply after starting: show the target colour at once.
+                g_textVisual = target;
+                g_textFrom = target;
+                g_textTo = target;
+                g_textFadeActive = false;
+            } else {
+                // Ease every text element from the currently displayed level
+                // to the new colour instead of snapping.
+                g_textFrom = g_textVisual;
+                g_textTo = target;
+                g_textFadeStart = now;
+                g_textFadeActive = std::abs(g_textTo - g_textFrom) > 0.001;
+                if (g_textFadeActive) EnsureAnimTimer();
+            }
+            if (g_textBrush) UpdateTextBrushColor();
+            if (mode == 2) {
+                // Fade the white silhouette overlays out over the originals.
+                for (const auto& state : g_tintedIcons) {
+                    if (state->kind != TintKind::Silhouette) continue;
+                    auto overlay = state->overlay.get();
+                    if (!state->whiteShown || !overlay || !overlay.Source()) continue;
+                    if (state->fadeActive) {
+                        if (state->fadeKind == FadeKind::Silhouette && state->fadeTo > 0.5) {
+                            state->fadeFrom = state->visualWhite;
+                            state->fadeTo = 0.0;
+                            state->fadeStart = now;
+                        }
+                        continue;
+                    }
+                    if (state->visualWhite <= 0.001) state->visualWhite = 1.0;
+                    StartSilhouetteFade(state, 0.0);
+                }
+            }
+            g_lastVisualMode = mode;
+        } else if (!g_textFadeActive) {
+            // Keep the shared brush at the steady target colour for any text
+            // element created since the last pass.
+            g_textVisual = target;
+            if (g_textBrush) UpdateTextBrushColor();
+        }
+    }
     UIElement tray = FindSystemTrayFrame(root, 0);
     if (!tray) tray = root;
     if (mode != 0) {
@@ -1292,6 +1700,8 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     if (mode != 0) {
         ScanTrayImages(tray, 0, false, false, false, false, false, mode);
         SweepTintedIcons();
+    } else {
+        g_textBrush = SolidColorBrush{ nullptr };
     }
     std::wstringstream summary;
     summary << L"Native tray targets processed/restored: " << changed
