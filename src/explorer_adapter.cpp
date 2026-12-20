@@ -766,23 +766,35 @@ void RemoveImageTintOverlay(SavedImageSource& saved) {
         }
     }
     if (saved.overlay) {
-        // Parent() can be transiently null while Explorer rebuilds the tray.
-        // Prefer the exact host panel captured when the overlay was attached.
+        // Explorer may reparent the overlay while rebuilding the tray. Try the
+        // originally captured panel first, but do not stop merely because that
+        // panel is still alive: the overlay may now belong to a different panel.
         try {
-            auto parent = saved.parent.get();
-            if (!parent) parent = saved.overlay.Parent().try_as<Panel>();
-            if (!parent)
-                parent = VisualTreeHelper::GetParent(saved.overlay).try_as<Panel>();
-            if (parent) {
-                auto children = parent.Children();
+            bool removed = false;
+            const auto removeFromPanel = [&](const Panel& panel) {
+                if (!panel || removed) return;
+                auto children = panel.Children();
                 for (uint32_t index = 0; index < children.Size(); ++index) {
                     if (children.GetAt(index) == saved.overlay) {
                         children.RemoveAt(index);
-                        break;
+                        removed = true;
+                        return;
                     }
                 }
-            }
-        } catch (...) {}
+            };
+
+            removeFromPanel(saved.parent.get());
+            if (!removed)
+                removeFromPanel(saved.overlay.Parent().try_as<Panel>());
+            if (!removed)
+                removeFromPanel(
+                    VisualTreeHelper::GetParent(saved.overlay).try_as<Panel>());
+
+            if (!removed)
+                Log(L"WARNING: EarTrumpet tint overlay was not found in saved/current parent panels during cleanup.");
+        } catch (...) {
+            Log(L"WARNING: EarTrumpet tint overlay removal raised an exception.");
+        }
     }
     saved.overlay = nullptr;
     saved.opacityCaptured = false;
