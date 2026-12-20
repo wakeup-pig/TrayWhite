@@ -591,6 +591,7 @@ std::mutex g_savedIconForegroundsMutex;
 
 struct SavedImageSource {
     winrt::weak_ref<Image> element;
+    winrt::weak_ref<Panel> parent;
     ImageSource original{ nullptr };
     Image overlay{ nullptr };
     winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
@@ -765,8 +766,14 @@ void RemoveImageTintOverlay(SavedImageSource& saved) {
         }
     }
     if (saved.overlay) {
+        // Parent() can be transiently null while Explorer rebuilds the tray.
+        // Prefer the exact host panel captured when the overlay was attached.
         try {
-            if (auto parent = saved.overlay.Parent().try_as<Panel>()) {
+            auto parent = saved.parent.get();
+            if (!parent) parent = saved.overlay.Parent().try_as<Panel>();
+            if (!parent)
+                parent = VisualTreeHelper::GetParent(saved.overlay).try_as<Panel>();
+            if (parent) {
                 auto children = parent.Children();
                 for (uint32_t index = 0; index < children.Size(); ++index) {
                     if (children.GetAt(index) == saved.overlay) {
@@ -830,6 +837,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode, bool forceRefresh) {
 
         SavedImageSource state{};
         state.element = winrt::make_weak(image);
+        state.parent = winrt::make_weak(parent);
         state.original = image.Source();
         state.originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
         state.originalOpacityValue = image.Opacity();
@@ -1206,43 +1214,53 @@ void EnsureControlForegroundObserver(const Control& control) {
 // parent's theme brush. Recolor the named Base parent as well as the glyph.
 void ApplyImeAdaptiveParentForeground(const TextBlock& glyph, int mode) {
     try {
+        // Do not assume Windows names the AdaptiveTextBlock wrapper "Base".
+        // Recolor every foreground-capable ancestor up to the real tray host.
+        std::vector<FrameworkElement> ancestors;
         DependencyObject parent = VisualTreeHelper::GetParent(glyph);
-        FrameworkElement adaptiveBase{ nullptr };
         bool insideTextIconContent = false;
-        for (int depth = 0; parent && depth < 16; ++depth) {
+        for (int depth = 0; parent && depth < 20; ++depth) {
             auto framework = parent.try_as<FrameworkElement>();
             if (framework) {
+                ancestors.push_back(framework);
                 const auto className = winrt::get_class_name(framework);
                 if (className == L"SystemTray.TextIconContent" ||
                     className == L"SystemTray.LanguageTextIconContent") {
                     insideTextIconContent = true;
                     break;
                 }
-                if (framework.Name() == L"Base")
-                    adaptiveBase = framework;
             }
             parent = VisualTreeHelper::GetParent(parent);
         }
-        if (!insideTextIconContent || !adaptiveBase) return;
+        if (!insideTextIconContent) return;
 
-        if (auto control = adaptiveBase.try_as<Control>()) {
-            ApplySavedControlForeground(control, mode);
-            if (mode != 0) EnsureControlForegroundObserver(control);
-            Log(L"IME supplementary glyph AdaptiveTextBlock Base foreground updated/restored.");
-        } else if (auto text = adaptiveBase.try_as<TextBlock>()) {
-            ApplySavedTextForeground(text, mode);
-            if (mode != 0) EnsureImeForegroundObserver(text);
-            Log(L"IME supplementary glyph Base TextBlock foreground updated/restored.");
-        } else {
-            Log(L"IME glyph matched but AdaptiveTextBlock Base has no foreground-capable XAML type.");
+        int updated = 0;
+        for (const auto& ancestor : ancestors) {
+            if (auto control = ancestor.try_as<Control>()) {
+                ApplySavedControlForeground(control, mode);
+                if (mode != 0) EnsureControlForegroundObserver(control);
+                ++updated;
+            } else if (auto text = ancestor.try_as<TextBlock>()) {
+                ApplySavedTextForeground(text, mode);
+                if (mode != 0) EnsureImeForegroundObserver(text);
+                ++updated;
+            } else if (auto icon = ancestor.try_as<IconElement>()) {
+                ApplySavedIconForeground(icon, mode);
+                if (mode != 0) EnsureIconForegroundObserver(icon);
+                ++updated;
+            }
         }
+        std::wstringstream line;
+        line << L"IME glyph ancestor chain foreground updated/restored: "
+             << updated << L" elements; mode=" << mode;
+        Log(line.str());
     } catch (const winrt::hresult_error& error) {
         std::wstringstream line;
-        line << L"IME AdaptiveTextBlock parent update failed: HRESULT=0x"
+        line << L"IME AdaptiveTextBlock ancestor update failed: HRESULT=0x"
              << std::hex << static_cast<unsigned long>(error.code());
         Log(line.str());
     } catch (...) {
-        Log(L"IME AdaptiveTextBlock parent update failed unexpectedly.");
+        Log(L"IME AdaptiveTextBlock ancestor update failed unexpectedly.");
     }
 }
 
@@ -1669,6 +1687,13 @@ void ApplyImeStatusRecursive(
                              << L"\" mode=" << mode;
                         Log(line.str());
                     }
+                }
+                auto languageControl = framework.try_as<Control>();
+                if (languageControl && nextLanguageText) {
+                    ApplySavedControlForeground(languageControl, mode);
+                    if (mode != 0) EnsureControlForegroundObserver(languageControl);
+                    ++matched;
+                    Log(L"Dedicated IME pass applied language Control foreground.");
                 }
                 auto iconElement = framework.try_as<IconElement>();
                 if (iconElement && (nextLanguageText || nextLanguageImage)) {
