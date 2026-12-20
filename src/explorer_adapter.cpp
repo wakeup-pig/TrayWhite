@@ -491,7 +491,7 @@ void ApplyNativeTrayElementsRecursive(
 }
 
 // ---------------------------------------------------------------------------
-// Bitmap tray icons (EarTrumpet and the language indicator image)
+// Bitmap tray icons (input-method 中/英 glyph and EarTrumpet)
 //
 // These icons are XAML Images, so Foreground has no effect. A separate Image
 // overlay is placed next to the original in its Grid; the original Image
@@ -870,12 +870,13 @@ void UpdateTintedIcon(const Image& image, int mode) {
     RenderTintedIconAsync(winrt::make_weak(image), state, state->generation);
 }
 
-void ScanTrayImages(const UIElement& element, int depth, bool inLanguageImage,
-                    bool inEarTrumpet, bool inWeChat, int mode) {
+void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
+                    bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat, int mode) {
     if (depth > 25) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
-        bool nextLanguage = inLanguageImage;
+        bool nextIndicator = inInputIndicator;
+        bool nextGlyphContent = inInputGlyphContent;
         bool nextEarTrumpet = inEarTrumpet;
         bool nextWeChat = inWeChat;
         if (framework) {
@@ -883,23 +884,35 @@ void ScanTrayImages(const UIElement& element, int depth, bool inLanguageImage,
             if (frameworkName == L"TrayWhiteImageTintOverlay") return;
             const auto className = winrt::get_class_name(framework);
             const std::wstring classText(className.c_str());
-            if (classText == L"SystemTray.LanguageImageIconContent") nextLanguage = true;
+            // The language-slot logo (on this machine the WeChat input method
+            // badge) is always left untouched, together with its whole subtree.
+            if (classText == L"SystemTray.LanguageImageIconContent") return;
 
             try {
                 const std::wstring accessibleName = winrt::Windows::UI::Xaml::Automation::
                     AutomationProperties::GetName(framework).c_str();
+                const bool inputIndicatorName = accessibleName.find(L"任务栏输入指示") != std::wstring::npos;
+                if (classText == L"SystemTray.IconView" && inputIndicatorName) {
+                    nextIndicator = true;
+                }
+                if (nextIndicator && classText == L"SystemTray.ImageIconContent") {
+                    nextGlyphContent = true;
+                }
                 if (ContainsInsensitive(accessibleName, L"eartrumpet") ||
                     ContainsInsensitive(frameworkName, L"eartrumpet")) {
                     nextEarTrumpet = true;
                 }
-                if (ContainsInsensitive(accessibleName, L"wechat") ||
-                    accessibleName.find(L"微信") != std::wstring::npos) {
+                // WeChat-related icons stay original, except the 中/英 glyph
+                // that Windows exposes through the input-indicator slot.
+                if (!inputIndicatorName &&
+                    (ContainsInsensitive(accessibleName, L"wechat") ||
+                     accessibleName.find(L"微信") != std::wstring::npos)) {
                     nextWeChat = true;
                 }
             } catch (...) {}
 
             if (auto image = framework.try_as<Image>()) {
-                if (nextLanguage || (!nextWeChat && nextEarTrumpet)) {
+                if (!nextWeChat && (nextGlyphContent || nextEarTrumpet)) {
                     UpdateTintedIcon(image, mode);
                 }
             }
@@ -908,7 +921,8 @@ void ScanTrayImages(const UIElement& element, int depth, bool inLanguageImage,
         for (int i = 0; i < count; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) {
-                ScanTrayImages(child, depth + 1, nextLanguage, nextEarTrumpet, nextWeChat, mode);
+                ScanTrayImages(child, depth + 1, nextIndicator, nextGlyphContent,
+                               nextEarTrumpet, nextWeChat, mode);
             }
         }
     } catch (...) {}
@@ -952,7 +966,7 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
     if (mode != 0) {
-        ScanTrayImages(tray, 0, false, false, false, mode);
+        ScanTrayImages(tray, 0, false, false, false, false, mode);
         SweepTintedIcons();
     }
     std::wstringstream summary;
