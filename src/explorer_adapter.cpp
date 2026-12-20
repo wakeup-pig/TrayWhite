@@ -120,6 +120,74 @@ bool RvaInSection(HMODULE module, DWORD rva, bool requireExecutable) {
     return false;
 }
 
+std::wstring EscapedForLog(const std::wstring& value, size_t limit = 120) {
+    std::wstring out;
+    const size_t count = value.size() < limit ? value.size() : limit;
+    wchar_t buffer[8]{};
+    for (size_t i = 0; i < count; ++i) {
+        const wchar_t ch = value[i];
+        if (ch >= 0x20 && ch < 0x7F) {
+            out += ch;
+        } else {
+            swprintf_s(buffer, L"\\u%04X", static_cast<unsigned>(ch & 0xFFFF));
+            out += buffer;
+        }
+    }
+    if (value.size() > limit) out += L"...";
+    return out;
+}
+
+void DumpLog(const std::wstring& message) {
+    wchar_t localAppData[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
+    if (length == 0 || length >= ARRAYSIZE(localAppData)) return;
+    std::wstring folder = std::wstring(localAppData) + L"\\" + kLogFolderName;
+    CreateDirectoryW(folder.c_str(), nullptr);
+    const std::wstring path = folder + L"\\xamltree.log";
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    const std::wstring line = message + L"\r\n";
+    DWORD written = 0;
+    WriteFile(file, line.c_str(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(file);
+}
+
+void DumpXamlTree(const UIElement& element, int depth, int& visited) {
+    if (depth > 45 || visited >= 1500) return;
+    ++visited;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        if (framework) {
+            std::wstringstream line;
+            line << L"[" << visited << L"] d" << depth
+                 << L" class=" << winrt::get_class_name(framework).c_str()
+                 << L" name=" << framework.Name().c_str();
+            try {
+                const auto accessibleName = winrt::Windows::UI::Xaml::Automation::
+                    AutomationProperties::GetName(framework);
+                if (accessibleName && accessibleName.size() > 0)
+                    line << L" an=" << EscapedForLog(accessibleName.c_str(), 64);
+            } catch (...) {}
+            if (auto text = framework.try_as<TextBlock>()) {
+                line << L" text=" << EscapedForLog(text.Text().c_str());
+            }
+            line << L" size=" << static_cast<int>(framework.ActualWidth() + 0.5)
+                 << L"x" << static_cast<int>(framework.ActualHeight() + 0.5)
+                 << L" vis=" << static_cast<int>(framework.Visibility());
+            DumpLog(line.str());
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count && visited < 1500; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) DumpXamlTree(child, depth + 1, visited);
+        }
+    } catch (...) {
+        DumpLog(L"<dump exception>");
+    }
+}
+
 bool TaskbarPdbMatches(HMODULE module) {
     if (!traywhite::symbols::kAvailable) {
         Log(L"Read-only probe refused: generated taskbar symbol metadata is unavailable.");
@@ -767,6 +835,15 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         UIElement content = root.Content();
         if (!content) {
             Log(L"XamlRoot.Content is null.");
+            return;
+        }
+        if (mode == 3) {
+            int visited = 0;
+            DumpLog(secondary ? L"===== secondary taskbar XAML tree ====="
+                              : L"===== primary taskbar XAML tree =====");
+            DumpXamlTree(content, 0, visited);
+            DumpLog(L"===== visited=" + std::to_wstring(visited) + L" =====");
+            SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
             return;
         }
         int changed = 0;

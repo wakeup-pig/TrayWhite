@@ -3,8 +3,11 @@ name: Build TrayWhite (Windows x64)
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master, recovery/native-clock-run81 ]
+    branches: [ main, master, recovery/native-clock-run81, recovery/simple ]
     tags: [ 'v*' ]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -42,11 +45,37 @@ jobs:
       - name: Build
         run: cmake --build build --config Release
 
+      - name: Package release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/Release/TrayWhite.exe dist/TrayWhite.exe
+          Copy-Item build/Release/TrayWhiteExplorerAdapter.dll dist/TrayWhiteExplorerAdapter.dll
+          if (!(Test-Path dist/TrayWhite.exe)) { throw "TrayWhite.exe missing" }
+          if (!(Test-Path dist/TrayWhiteExplorerAdapter.dll)) { throw "Adapter DLL missing" }
+          if ((Get-Item dist/TrayWhite.exe).Length -lt 40960) { throw "EXE unexpectedly small" }
+          if ((Get-Item dist/TrayWhiteExplorerAdapter.dll).Length -lt 40960) { throw "DLL unexpectedly small" }
+          Compress-Archive -Path dist/TrayWhite.exe, dist/TrayWhiteExplorerAdapter.dll -DestinationPath dist/TrayWhite-Windows-x64.zip -Force
+          (Get-FileHash dist/TrayWhite.exe -Algorithm SHA256).Hash | Set-Content dist/TrayWhite.exe.sha256
+
+      - name: Publish build-latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-latest"
+          $notes = "GitHub Actions automatic build. commit: $env:GITHUB_SHA run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "TrayWhite latest build" --notes $notes --prerelease
+          }
+          gh release upload $tag --repo $env:GITHUB_REPOSITORY --clobber dist/TrayWhite.exe dist/TrayWhiteExplorerAdapter.dll dist/TrayWhite-Windows-x64.zip dist/TrayWhite.exe.sha256
+
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
           name: TrayWhite-windows-x64-prototype
           path: |
-            build/Release/TrayWhite.exe
-            build/Release/TrayWhiteExplorerAdapter.dll
+            dist/TrayWhite.exe
+            dist/TrayWhiteExplorerAdapter.dll
           if-no-files-found: error
