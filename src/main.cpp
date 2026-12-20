@@ -784,7 +784,7 @@ void ApplyCurrentModeIfNeeded() {
     const ULONGLONG now = GetTickCount64();
     // Contrast is sampled frequently, but Explorer only needs a command when
     // the selected color changes or as a low-frequency recovery refresh.
-    if (effective != g_lastAppliedMode || now - g_lastApplyTick >= 10000) {
+    if (effective != g_lastAppliedMode || now - g_lastApplyTick >= 400) {
         ApplyCurrentModeToTaskbars();
     }
 }
@@ -908,7 +908,6 @@ void ShowMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::White ? MF_CHECKED : 0), 2, L"白色");
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"黑色");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 8, L"导出任务栏界面树（诊断）");
     AppendMenuW(menu, MF_STRING, 6, L"检查任务栏控件（诊断）");
     AppendMenuW(menu, MF_STRING, 7, L"重新应用当前颜色");
     AppendMenuW(menu, MF_STRING, 4, L"打开日志文件夹");
@@ -931,12 +930,6 @@ void ShowMenu(HWND hwnd) {
         Log(L"Starting one-shot, read-only Explorer XAML inspection.");
         ProbeAllTaskbarXaml(EffectiveColorMode());
         ShellExecuteW(nullptr, L"open", (DataDir() + L"\\traywhite.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
-    if (cmd == 8) {
-        DeleteFileW((DataDir() + L"\\xamltree.log").c_str());
-        Log(L"Dumping taskbar XAML tree for diagnostics.");
-        ProbeAllTaskbarXaml(3);
-        ShellExecuteW(nullptr, L"open", (DataDir() + L"\\xamltree.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -974,8 +967,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 << L" executable=\"" << executablePath
                 << L"\". Experimental native clock text coloring build.";
         Log(startup.str());
-        DeleteFileW((DataDir() + L"\\xamltree.log").c_str());
-        ProbeAllTaskbarXaml(3);
         return 0;
     }
     case WM_TIMER: {

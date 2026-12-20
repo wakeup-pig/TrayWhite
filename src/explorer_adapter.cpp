@@ -4,51 +4,71 @@
 #include <winver.h>
 #include <cstdint>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cwctype>
 #include <string>
 #include <sstream>
 #include <vector>
-#include <mutex>
+#include <memory>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
 
+struct __declspec(uuid("905A0FEF-BC53-11DF-8C49-001E4FC686DA")) ITrayWhiteBufferByteAccess : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Buffer(BYTE** value) = 0;
+};
+
 using winrt::Windows::UI::Xaml::FrameworkElement;
+using winrt::Windows::UI::Xaml::DependencyObject;
+using winrt::Windows::UI::Xaml::DependencyProperty;
+using winrt::Windows::UI::Xaml::UIElement;
+using winrt::Windows::UI::Xaml::XamlRoot;
+using winrt::Windows::UI::Xaml::Visibility;
 using winrt::Windows::UI::Xaml::Controls::Control;
+using winrt::Windows::UI::Xaml::Controls::Image;
+using winrt::Windows::UI::Xaml::Controls::Grid;
+using winrt::Windows::UI::Xaml::Controls::Panel;
 using winrt::Windows::UI::Xaml::Controls::TextBlock;
 using winrt::Windows::UI::Xaml::Media::Brush;
 using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
-using winrt::Windows::UI::Xaml::UIElement;
-using winrt::Windows::UI::Xaml::XamlRoot;
+using winrt::Windows::UI::Xaml::Media::ImageSource;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
+using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
+using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
 
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
-
-struct SavedForeground { winrt::weak_ref<TextBlock> element; Brush original{ nullptr }; };
-std::vector<SavedForeground> g_savedForegrounds;
-std::mutex g_savedForegroundsMutex;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
+
+struct SavedForeground {
+    winrt::weak_ref<TextBlock> element;
+    Brush original{ nullptr };
+};
+std::vector<SavedForeground> g_savedForegrounds;
+
+int g_nativeTrayMode = 2;  // 0 = restore, 1 = white, 2 = black
 
 void Log(const std::wstring& message) {
     wchar_t localAppData[MAX_PATH]{};
     const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
     if (length == 0 || length >= ARRAYSIZE(localAppData)) return;
 
-    std::wstring folder = localAppData;
-    folder += L"\\";
-    folder += kLogFolderName;
+    std::wstring folder = std::wstring(localAppData) + L"\\" + kLogFolderName;
     CreateDirectoryW(folder.c_str(), nullptr);
 
-    std::wstring path = folder + L"\\" + kLogFileName;
+    const std::wstring path = folder + L"\\" + kLogFileName;
     HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -120,118 +140,38 @@ bool RvaInSection(HMODULE module, DWORD rva, bool requireExecutable) {
     return false;
 }
 
-std::wstring EscapedForLog(const std::wstring& value, size_t limit = 120) {
-    std::wstring out;
-    const size_t count = value.size() < limit ? value.size() : limit;
-    wchar_t buffer[8]{};
-    for (size_t i = 0; i < count; ++i) {
-        const wchar_t ch = value[i];
-        if (ch >= 0x20 && ch < 0x7F) {
-            out += ch;
-        } else {
-            swprintf_s(buffer, L"\\u%04X", static_cast<unsigned>(ch & 0xFFFF));
-            out += buffer;
-        }
-    }
-    if (value.size() > limit) out += L"...";
-    return out;
-}
-
-void DumpLog(const std::wstring& message) {
-    wchar_t localAppData[MAX_PATH]{};
-    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
-    if (length == 0 || length >= ARRAYSIZE(localAppData)) return;
-    std::wstring folder = std::wstring(localAppData) + L"\\" + kLogFolderName;
-    CreateDirectoryW(folder.c_str(), nullptr);
-    const std::wstring path = folder + L"\\xamltree.log";
-    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    const std::wstring line = message + L"\r\n";
-    DWORD written = 0;
-    WriteFile(file, line.c_str(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
-    CloseHandle(file);
-}
-
-void DumpXamlTree(const UIElement& element, int depth, int& visited) {
-    if (depth > 45 || visited >= 1500) return;
-    ++visited;
-    try {
-        auto framework = element.try_as<FrameworkElement>();
-        if (framework) {
-            std::wstringstream line;
-            line << L"[" << visited << L"] d" << depth
-                 << L" class=" << winrt::get_class_name(framework).c_str()
-                 << L" name=" << framework.Name().c_str();
-            try {
-                const auto accessibleName = winrt::Windows::UI::Xaml::Automation::
-                    AutomationProperties::GetName(framework);
-                if (accessibleName.size() > 0)
-                    line << L" an=" << EscapedForLog(accessibleName.c_str(), 64);
-            } catch (...) {}
-            if (auto text = framework.try_as<TextBlock>()) {
-                line << L" text=" << EscapedForLog(text.Text().c_str());
-            }
-            line << L" size=" << static_cast<int>(framework.ActualWidth() + 0.5)
-                 << L"x" << static_cast<int>(framework.ActualHeight() + 0.5)
-                 << L" vis=" << static_cast<int>(framework.Visibility());
-            DumpLog(line.str());
-        }
-        const int count = VisualTreeHelper::GetChildrenCount(element);
-        for (int i = 0; i < count && visited < 1500; ++i) {
-            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
-            if (child) DumpXamlTree(child, depth + 1, visited);
-        }
-    } catch (...) {
-        DumpLog(L"<dump exception>");
-    }
-}
-
 bool TaskbarPdbMatches(HMODULE module) {
     if (!traywhite::symbols::kAvailable) {
-        Log(L"Read-only probe refused: generated taskbar symbol metadata is unavailable.");
+        Log(L"Probe refused: generated taskbar symbol metadata is unavailable.");
         return false;
     }
     if (!module) {
-        Log(L"Read-only probe refused: taskbar.dll is not loaded in Explorer.");
+        Log(L"Probe refused: taskbar.dll is not loaded in Explorer.");
         return false;
     }
 
     const auto* base = reinterpret_cast<const BYTE*>(module);
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (!IsReadable(dos, sizeof(*dos)) || dos->e_magic != IMAGE_DOS_SIGNATURE ||
-        dos->e_lfanew <= 0) {
-        Log(L"Read-only probe refused: invalid taskbar.dll DOS header.");
-        return false;
-    }
+        dos->e_lfanew <= 0) return false;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (!IsReadable(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE ||
         nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
         nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DEBUG) {
-        Log(L"Read-only probe refused: unsupported taskbar.dll PE image.");
         return false;
     }
 
     const auto& debugDirectory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
     if (!debugDirectory.VirtualAddress ||
         debugDirectory.Size < sizeof(IMAGE_DEBUG_DIRECTORY) ||
-        debugDirectory.VirtualAddress >= nt->OptionalHeader.SizeOfImage) {
-        Log(L"Read-only probe refused: taskbar.dll has no valid debug directory.");
-        return false;
-    }
-    if (debugDirectory.Size >
-            nt->OptionalHeader.SizeOfImage - debugDirectory.VirtualAddress) {
-        Log(L"Read-only probe refused: taskbar.dll debug directory exceeds the mapped image.");
+        debugDirectory.VirtualAddress >= nt->OptionalHeader.SizeOfImage ||
+        debugDirectory.Size > nt->OptionalHeader.SizeOfImage - debugDirectory.VirtualAddress) {
         return false;
     }
     const auto* entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(
         base + debugDirectory.VirtualAddress);
-    if (!IsReadable(entries, debugDirectory.Size)) {
-        Log(L"Read-only probe refused: taskbar.dll debug directory is not readable.");
-        return false;
-    }
+    if (!IsReadable(entries, debugDirectory.Size)) return false;
     const size_t count = debugDirectory.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
     for (size_t i = 0; i < count; ++i) {
         if (entries[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW ||
@@ -252,13 +192,10 @@ bool TaskbarPdbMatches(HMODULE module) {
         const bool matches = SUCCEEDED(parse) &&
             IsEqualGUID(actualGuid, expectedGuid) &&
             actualAge == traywhite::symbols::kPdbAge;
-        Log(matches
-            ? L"taskbar.dll PDB identity matches generated symbol metadata."
-            : L"Read-only probe refused: taskbar.dll PDB GUID/Age mismatch.");
+        if (!matches) Log(L"Probe refused: taskbar.dll PDB GUID/Age mismatch.");
         return matches;
     }
-
-    Log(L"Read-only probe refused: no RSDS CodeView record in taskbar.dll.");
+    Log(L"Probe refused: no RSDS CodeView record in taskbar.dll.");
     return false;
 }
 
@@ -281,15 +218,13 @@ bool SafeReadPointer(const void* address, void** value) {
     }
 }
 
-void* FindTaskBandInterface(HWND taskbarWindow, bool secondary,
-                              std::uintptr_t vtableRva) {
+void* FindTaskBandInterface(HWND taskbarWindow, bool secondary, std::uintptr_t vtableRva) {
     HWND taskSwitchWindow = secondary
         ? FindWindowExW(taskbarWindow, nullptr, L"WorkerW", nullptr)
         : reinterpret_cast<HWND>(GetPropW(taskbarWindow, L"TaskbandHWND"));
     if (!taskSwitchWindow) {
-        Log(secondary
-            ? L"Secondary taskbar WorkerW child was not found."
-            : L"TaskbandHWND property was not found.");
+        Log(secondary ? L"Secondary taskbar WorkerW child was not found."
+                      : L"TaskbandHWND property was not found.");
         return nullptr;
     }
 
@@ -305,16 +240,10 @@ void* FindTaskBandInterface(HWND taskbarWindow, bool secondary,
     for (int i = 0; i < 20; ++i) {
         void* currentVtable = nullptr;
         if (!SafeReadPointer(cursor, &currentVtable)) break;
-        if (currentVtable == expectedVtable) {
-            std::wstringstream line;
-            line << L"Taskband interface found at object offset " << (i * sizeof(void*))
-                 << L"; object=" << cursor << L"; vtable=" << currentVtable;
-            Log(line.str());
-            return cursor;
-        }
+        if (currentVtable == expectedVtable) return cursor;
         cursor = static_cast<void**>(cursor) + 1;
     }
-    Log(L"Matching taskband interface vtable was not found in the first 20 pointer slots.");
+    Log(L"Matching taskband interface vtable was not found.");
     return nullptr;
 }
 
@@ -344,7 +273,6 @@ bool SafeReadFrameElementOffset(std::uintptr_t functionRva, size_t* offset) {
     HMODULE module = GetModuleHandleW(L"taskbar.dll");
     const BYTE* code = reinterpret_cast<const BYTE*>(module) + functionRva;
     if (!IsReadable(code, 8)) return false;
-    // Build-specific x64 prologue pattern used by the matching public taskbar mod.
     if (code[0] != 0x48 || code[1] != 0x83 || code[2] != 0xEC ||
         code[4] != 0x48 || code[5] != 0x83 || code[6] != 0xC1 ||
         code[7] < 0x10 || code[7] > 0x7F) {
@@ -352,10 +280,6 @@ bool SafeReadFrameElementOffset(std::uintptr_t functionRva, size_t* offset) {
         return false;
     }
     *offset = code[7];
-    std::wstringstream line;
-    line << L"TaskbarHost element IUnknown offset derived from FrameHeight prologue: 0x"
-         << std::hex << *offset;
-    Log(line.str());
     return true;
 }
 
@@ -380,80 +304,16 @@ bool SafeDecref(void* controlBlock, std::uintptr_t functionRva) {
     return false;
 }
 
-std::wstring OneLineText(std::wstring value) {
-    for (auto& ch : value) {
-        if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
-    }
-    if (value.size() > 96) value.resize(96);
-    return value;
+bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
+    std::wstring lowerNeedle(needle ? needle : L"");
+    for (auto& ch : value) ch = static_cast<wchar_t>(towlower(ch));
+    for (auto& ch : lowerNeedle) ch = static_cast<wchar_t>(towlower(ch));
+    return !lowerNeedle.empty() && value.find(lowerNeedle) != std::wstring::npos;
 }
 
-std::wstring BrushDescription(const Brush& brush) {
-    if (!brush) return L"<null>";
-    auto solid = brush.try_as<SolidColorBrush>();
-    if (solid) {
-        const auto color = solid.Color();
-        std::wstringstream value;
-        value << L"SolidColorBrush(A=" << static_cast<unsigned>(color.A)
-              << L",R=" << static_cast<unsigned>(color.R)
-              << L",G=" << static_cast<unsigned>(color.G)
-              << L",B=" << static_cast<unsigned>(color.B) << L")";
-        return value.str();
-    }
-    const auto brushClass = winrt::get_class_name(brush);
-    return std::wstring(brushClass.c_str());
-}
-
-std::wstring ForegroundDescription(const FrameworkElement& element) {
-    try {
-        auto textBlock = element.try_as<TextBlock>();
-        if (textBlock) return BrushDescription(textBlock.Foreground());
-
-        auto control = element.try_as<Control>();
-        if (control) return BrushDescription(control.Foreground());
-    } catch (const winrt::hresult_error& error) {
-        std::wstringstream value;
-        value << L"<HRESULT=0x" << std::hex
-              << static_cast<unsigned long>(error.code()) << L">";
-        return value.str();
-    } catch (...) {
-        return L"<inspection-exception>";
-    }
-    return L"<no-foreground-property>";
-}
-
-void WalkXamlTree(const UIElement& element, int depth, int& visited) {
-    if (depth > 28 || visited >= 600) return;
-    ++visited;
-    try {
-        auto frameworkElement = element.try_as<FrameworkElement>();
-        if (frameworkElement) {
-            const auto name = frameworkElement.Name();
-            const auto className = winrt::get_class_name(frameworkElement);
-            std::wstringstream line;
-            line << L"XAML[" << visited << L"] depth=" << depth
-                 << L" class=\"" << className.c_str()
-                 << L"\" name=\"" << name.c_str() << L"\""
-                 << L" size=" << frameworkElement.ActualWidth()
-                 << L"x" << frameworkElement.ActualHeight()
-                 << L" foreground=" << ForegroundDescription(frameworkElement);
-            Log(line.str());
-        }
-
-        const int childCount = VisualTreeHelper::GetChildrenCount(element);
-        for (int i = 0; i < childCount && visited < 600; ++i) {
-            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
-            if (child) WalkXamlTree(child, depth + 1, visited);
-        }
-    } catch (const winrt::hresult_error& error) {
-        std::wstringstream line;
-        line << L"XAML tree traversal HRESULT=0x" << std::hex
-             << static_cast<unsigned long>(error.code());
-        Log(line.str());
-    } catch (...) {
-        Log(L"XAML tree traversal raised an unexpected C++ exception.");
-    }
-}
+// ---------------------------------------------------------------------------
+// Native text elements (clock, network/volume glyphs, language text, chevron)
+// ---------------------------------------------------------------------------
 
 bool HasSavedForeground(const TextBlock& element) {
     for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
@@ -468,6 +328,38 @@ bool HasSavedForeground(const TextBlock& element) {
     return false;
 }
 
+void ApplySavedTextForeground(const TextBlock& text, int mode) {
+    if (mode == 0) {
+        for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
+            auto saved = it->element.get();
+            if (!saved) {
+                it = g_savedForegrounds.erase(it);
+                continue;
+            }
+            if (winrt::get_abi(saved) == winrt::get_abi(text)) {
+                saved.Foreground(it->original);
+                it = g_savedForegrounds.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return;
+    }
+
+    if (!HasSavedForeground(text)) {
+        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
+    }
+    const winrt::Windows::UI::Color color = mode == 1
+        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
+        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
+    auto current = text.Foreground().try_as<SolidColorBrush>();
+    if (!current || current.Color().A != color.A ||
+        current.Color().R != color.R || current.Color().G != color.G ||
+        current.Color().B != color.B) {
+        text.Foreground(SolidColorBrush(color));
+    }
+}
+
 void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int mode) {
     if (depth > 28 || changed >= 32) return;
     try {
@@ -475,39 +367,9 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
         if (framework) {
             const auto name = framework.Name();
             if (name == L"TimeInnerTextBlock" || name == L"DateInnerTextBlock") {
-                auto text = framework.try_as<TextBlock>();
-                if (text) {
-                    std::lock_guard<std::mutex> savedLock(g_savedForegroundsMutex);
-                    if (mode == 0) {
-                        for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
-                            auto savedElement = it->element.get();
-                            if (!savedElement) {
-                                it = g_savedForegrounds.erase(it);
-                                continue;
-                            }
-                            if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
-                                savedElement.Foreground(it->original);
-                                it = g_savedForegrounds.erase(it);
-                                ++changed;
-                            } else ++it;
-                        }
-                    } else {
-                        if (!HasSavedForeground(text))
-                            g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
-                        const winrt::Windows::UI::Color color = mode == 1
-                            ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
-                            : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-                        auto currentBrush = text.Foreground().try_as<SolidColorBrush>();
-                        const bool alreadyCorrect = currentBrush &&
-                            currentBrush.Color().A == color.A &&
-                            currentBrush.Color().R == color.R &&
-                            currentBrush.Color().G == color.G &&
-                            currentBrush.Color().B == color.B;
-                        if (!alreadyCorrect) {
-                            text.Foreground(SolidColorBrush(color));
-                            ++changed;
-                        }
-                    }
+                if (auto text = framework.try_as<TextBlock>()) {
+                    ApplySavedTextForeground(text, mode);
+                    ++changed;
                 }
             }
         }
@@ -521,18 +383,8 @@ void ApplyNamedClockText(const UIElement& element, int depth, int& changed, int 
         line << L"Clock text color operation HRESULT=0x" << std::hex
              << static_cast<unsigned long>(error.code());
         Log(line.str());
-    } catch (...) {
-        Log(L"Clock text color operation raised an exception.");
-    }
+    } catch (...) {}
 }
-
-
-struct SavedControlForeground {
-    winrt::weak_ref<Control> element;
-    Brush original{ nullptr };
-};
-std::vector<SavedControlForeground> g_savedControlForegrounds;
-std::mutex g_savedControlForegroundsMutex;
 
 bool IsVolumeGlyph(const std::wstring& value) {
     if (value.size() != 1) return false;
@@ -561,123 +413,39 @@ bool IsNetworkGlyph(const std::wstring& value) {
     }
 }
 
-bool ContainsInsensitive(std::wstring value, const wchar_t* needle) {
-    std::wstring lowerNeedle(needle ? needle : L"");
-    for (auto& ch : value) ch = static_cast<wchar_t>(towlower(ch));
-    for (auto& ch : lowerNeedle) ch = static_cast<wchar_t>(towlower(ch));
-    return !lowerNeedle.empty() && value.find(lowerNeedle) != std::wstring::npos;
-}
-
-void ApplySavedTextForeground(const TextBlock& text, int mode) {
-    std::lock_guard<std::mutex> lock(g_savedForegroundsMutex);
-    if (mode == 0) {
-        for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
-            auto saved = it->element.get();
-            if (!saved) {
-                it = g_savedForegrounds.erase(it);
-                continue;
-            }
-            if (winrt::get_abi(saved) == winrt::get_abi(text)) {
-                saved.Foreground(it->original);
-                it = g_savedForegrounds.erase(it);
-                Log(L"Restored native tray text foreground.");
-            } else {
-                ++it;
-            }
-        }
-        return;
-    }
-
-    if (!HasSavedForeground(text)) {
-        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
-    }
-    const winrt::Windows::UI::Color color = mode == 1
-        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
-        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-    auto current = text.Foreground().try_as<SolidColorBrush>();
-    if (!current || current.Color().A != color.A ||
-        current.Color().R != color.R || current.Color().G != color.G ||
-        current.Color().B != color.B) {
-        text.Foreground(SolidColorBrush(color));
-    }
-}
-
-void ApplySavedControlForeground(const Control& control, int mode) {
-    std::lock_guard<std::mutex> lock(g_savedControlForegroundsMutex);
-    if (mode == 0) {
-        for (auto it = g_savedControlForegrounds.begin();
-             it != g_savedControlForegrounds.end();) {
-            auto saved = it->element.get();
-            if (!saved) {
-                it = g_savedControlForegrounds.erase(it);
-                continue;
-            }
-            if (winrt::get_abi(saved) == winrt::get_abi(control)) {
-                saved.Foreground(it->original);
-                it = g_savedControlForegrounds.erase(it);
-                Log(L"Restored EarTrumpet tray control foreground.");
-            } else {
-                ++it;
-            }
-        }
-        return;
-    }
-
-    bool found = false;
-    for (const auto& state : g_savedControlForegrounds) {
-        auto saved = state.element.get();
-        if (saved && winrt::get_abi(saved) == winrt::get_abi(control)) {
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
-        g_savedControlForegrounds.push_back(
-            { winrt::make_weak(control), control.Foreground() });
-    }
-    const winrt::Windows::UI::Color color = mode == 1
-        ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
-        : winrt::Windows::UI::Color{ 255, 0, 0, 0 };
-    auto current = control.Foreground().try_as<SolidColorBrush>();
-    if (!current || current.Color().A != color.A ||
-        current.Color().R != color.R || current.Color().G != color.G ||
-        current.Color().B != color.B) {
-        control.Foreground(SolidColorBrush(color));
-    }
-}
-
-// This deliberately targets only native volume/network glyphs, the native
-// language text indicator, and the explicitly named EarTrumpet notification
-// icon. WeChat is excluded by its accessible name before descending.
 void ApplyNativeTrayElementsRecursive(
     const UIElement& element, int depth, int mode,
-    bool inControlCenter, bool inLanguageText, bool inEarTrumpet,
-    bool inWeChat, int& changed) {
-    if (depth > 30 || changed >= 96) return;
+    bool inControlCenter, bool inLanguageText, bool inChevron,
+    bool inEarTrumpet, bool inWeChat, int& changed) {
+    if (depth > 25 || changed >= 64) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
         bool nextControlCenter = inControlCenter;
         bool nextLanguageText = inLanguageText;
+        bool nextChevron = inChevron;
         bool nextEarTrumpet = inEarTrumpet;
         bool nextWeChat = inWeChat;
 
         if (framework) {
             const auto className = winrt::get_class_name(framework);
-            const auto name = framework.Name();
-            if (name == L"ControlCenterButton") nextControlCenter = true;
-            // Windows builds differ: LanguageTextIconContent may be exposed as
-            // either the runtime class or the FrameworkElement name.
-            if (ContainsInsensitive(std::wstring(className.c_str()), L"LanguageTextIconContent") ||
-                ContainsInsensitive(std::wstring(name.c_str()), L"LanguageTextIconContent"))
+            const std::wstring classText(className.c_str());
+            const std::wstring frameworkName(framework.Name().c_str());
+            if (frameworkName == L"ControlCenterButton") nextControlCenter = true;
+            if (classText.find(L"LanguageTextIconContent") != std::wstring::npos ||
+                frameworkName == L"LanguageInnerTextBlock") {
                 nextLanguageText = true;
+            }
+            if (classText == L"SystemTray.ChevronIconView") nextChevron = true;
 
             std::wstring accessibleName;
             try {
                 accessibleName = winrt::Windows::UI::Xaml::Automation::
                     AutomationProperties::GetName(framework).c_str();
             } catch (...) {}
+            if (accessibleName.find(L"任务栏输入指示") != std::wstring::npos) {
+                nextLanguageText = true;
+            }
 
-            const std::wstring frameworkName(name.c_str());
             if (ContainsInsensitive(accessibleName, L"wechat") ||
                 ContainsInsensitive(frameworkName, L"wechat") ||
                 accessibleName.find(L"微信") != std::wstring::npos ||
@@ -690,77 +458,440 @@ void ApplyNativeTrayElementsRecursive(
                 nextEarTrumpet = true;
             }
 
-            // Recolor only foreground-capable descendants inside the
-            // explicitly identified EarTrumpet icon subtree. ImageIcon bitmap
-            // pixels are intentionally not altered by this operation.
-            if (!nextWeChat && nextEarTrumpet) {
-                auto control = framework.try_as<Control>();
-                if (control) {
-                    ApplySavedControlForeground(control, mode);
-                    ++changed;
-                }
-            }
-
-            auto text = framework.try_as<TextBlock>();
-            if (text && !nextWeChat) {
+            if (auto text = framework.try_as<TextBlock>()) {
                 const std::wstring value(text.Text().c_str());
                 const bool nativeVolumeOrNetwork = nextControlCenter &&
                     (IsVolumeGlyph(value) || IsNetworkGlyph(value));
+                // The visible IME indicator is an Image on current Windows 11
+                // builds; a text variant is still handled if it appears.
                 const bool nativeLanguageIndicator = nextLanguageText;
-                const bool earTrumpetText = nextEarTrumpet;
-                if (nativeVolumeOrNetwork || nativeLanguageIndicator || earTrumpetText) {
-                    ApplySavedTextForeground(text, mode);
-                    ++changed;
-                    if (nativeVolumeOrNetwork) {
-                        Log(IsVolumeGlyph(value)
-                            ? L"Native volume glyph foreground updated/restored."
-                            : L"Native network glyph foreground updated/restored.");
-                    } else if (nativeLanguageIndicator) {
-                        Log(L"Native language indicator text foreground updated/restored.");
-                    } else {
-                        Log(L"EarTrumpet foreground-capable text descendant updated/restored.");
+                const bool nativeChevron = nextChevron;
+                const bool earTrumpetText = nextEarTrumpet && !nextWeChat;
+                if (!nextWeChat || nativeLanguageIndicator) {
+                    if (nativeVolumeOrNetwork || nativeLanguageIndicator ||
+                        nativeChevron || earTrumpetText) {
+                        ApplySavedTextForeground(text, mode);
+                        ++changed;
                     }
                 }
             }
         }
 
         const int count = VisualTreeHelper::GetChildrenCount(element);
-        for (int i = 0; i < count && changed < 96; ++i) {
+        for (int i = 0; i < count && changed < 64; ++i) {
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) {
                 ApplyNativeTrayElementsRecursive(
                     child, depth + 1, mode, nextControlCenter,
-                    nextLanguageText, nextEarTrumpet, nextWeChat, changed);
+                    nextLanguageText, nextChevron, nextEarTrumpet, nextWeChat, changed);
             }
         }
     } catch (const winrt::hresult_error& error) {
         std::wstringstream line;
-        line << L"Native tray color operation HRESULT=0x" << std::hex
+        line << L"Native tray text operation HRESULT=0x" << std::hex
+             << static_cast<unsigned long>(error.code());
+        Log(line.str());
+    } catch (...) {}
+}
+
+// ---------------------------------------------------------------------------
+// Bitmap tray icons (EarTrumpet and the language indicator image)
+//
+// These icons are XAML Images, so Foreground has no effect. A separate Image
+// overlay is placed next to the original in its Grid; the original Image
+// (and Explorer's binding for it) is never modified. The overlay shows a
+// white silhouette rendered from the original in the background colour
+// (fully transparent where the icon is transparent). The original is only
+// hidden while a ready overlay is shown, and is restored before the overlay
+// is removed, so there is no blank frame in either direction.
+// ---------------------------------------------------------------------------
+
+bool GetBufferBytes(const winrt::Windows::Storage::Streams::IBuffer& buffer, BYTE** bytes) {
+    if (!bytes) return false;
+    *bytes = nullptr;
+    auto unknown = reinterpret_cast<IUnknown*>(winrt::get_abi(buffer));
+    if (!unknown) return false;
+    ITrayWhiteBufferByteAccess* access = nullptr;
+    if (FAILED(unknown->QueryInterface(__uuidof(ITrayWhiteBufferByteAccess),
+                                       reinterpret_cast<void**>(&access))) || !access) {
+        return false;
+    }
+    BYTE* raw = nullptr;
+    const HRESULT hr = access->Buffer(&raw);
+    access->Release();
+    if (FAILED(hr) || !raw) return false;
+    *bytes = raw;
+    return true;
+}
+
+struct TintedIconState {
+    winrt::weak_ref<Image> image;
+    winrt::weak_ref<Image> overlay;
+    winrt::weak_ref<Panel> host;
+    winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
+    double originalOpacityValue = 1.0;
+    uintptr_t trackedSource = 0;
+    uint64_t generation = 0;
+    bool pending = false;
+    bool whiteShown = false;
+    int readyMode = 0;
+};
+
+std::vector<std::shared_ptr<TintedIconState>> g_tintedIcons;
+
+std::shared_ptr<TintedIconState> FindTintedIcon(const Image& image) {
+    const auto identity = winrt::get_abi(image);
+    for (auto& state : g_tintedIcons) {
+        auto current = state->image.get();
+        if (current && winrt::get_abi(current) == identity) return state;
+    }
+    return nullptr;
+}
+
+void RestoreIconOpacity(const std::shared_ptr<TintedIconState>& state) {
+    auto image = state->image.get();
+    if (!image) return;
+    try {
+        const auto property = UIElement::OpacityProperty();
+        if (state->originalOpacity == DependencyProperty::UnsetValue())
+            image.ClearValue(property);
+        else if (state->originalOpacity)
+            image.SetValue(property, state->originalOpacity);
+    } catch (...) {}
+}
+
+void DetachOverlay(const std::shared_ptr<TintedIconState>& state) {
+    auto overlay = state->overlay.get();
+    if (!overlay) return;
+    try {
+        auto parent = VisualTreeHelper::GetParent(overlay).try_as<Panel>();
+        if (!parent) parent = state->host.get();
+        if (parent) {
+            auto children = parent.Children();
+            for (uint32_t index = 0; index < children.Size(); ++index) {
+                if (children.GetAt(index) == overlay) {
+                    children.RemoveAt(index);
+                    break;
+                }
+            }
+        }
+    } catch (...) {}
+    state->overlay = nullptr;
+}
+
+void RestoreTintedIcon(const std::shared_ptr<TintedIconState>& state) {
+    // Show the original before removing the overlay: never a blank frame.
+    RestoreIconOpacity(state);
+    if (auto overlay = state->overlay.get()) {
+        try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
+    }
+    DetachOverlay(state);
+    state->whiteShown = false;
+    state->readyMode = 0;
+    state->pending = false;
+    ++state->generation;
+}
+
+void RestoreAllTintedIcons() {
+    for (auto& state : g_tintedIcons) {
+        RestoreIconOpacity(state);
+        DetachOverlay(state);
+        state->whiteShown = false;
+        state->readyMode = 0;
+        state->pending = false;
+        ++state->generation;
+    }
+    g_tintedIcons.clear();
+}
+
+std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {
+    auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
+    if (!parent) {
+        Log(L"Tray image tint skipped: source image is not hosted by a Grid.");
+        return nullptr;
+    }
+    auto children = parent.Children();
+    uint32_t index = 0;
+    bool found = false;
+    for (uint32_t childIndex = 0; childIndex < children.Size(); ++childIndex) {
+        if (children.GetAt(childIndex) == image) {
+            index = childIndex;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        Log(L"Tray image tint skipped: source image was not found in its parent Grid.");
+        return nullptr;
+    }
+
+    auto state = std::make_shared<TintedIconState>();
+    state->image = winrt::make_weak(image);
+    state->host = winrt::make_weak(parent.try_as<Panel>());
+    state->originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
+    state->originalOpacityValue = image.Opacity();
+    const auto source = image.Source();
+    state->trackedSource = source ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
+
+    Image overlay;
+    try {
+        overlay.Name(L"TrayWhiteImageTintOverlay");
+    } catch (...) {}
+    overlay.IsHitTestVisible(false);
+    overlay.Stretch(image.Stretch());
+    overlay.Width(image.Width());
+    overlay.Height(image.Height());
+    overlay.MinWidth(image.MinWidth());
+    overlay.MaxWidth(image.MaxWidth());
+    overlay.MinHeight(image.MinHeight());
+    overlay.MaxHeight(image.MaxHeight());
+    overlay.Margin(image.Margin());
+    overlay.HorizontalAlignment(image.HorizontalAlignment());
+    overlay.VerticalAlignment(image.VerticalAlignment());
+    overlay.FlowDirection(image.FlowDirection());
+    overlay.UseLayoutRounding(image.UseLayoutRounding());
+    overlay.Clip(image.Clip());
+    overlay.Opacity(state->originalOpacityValue);
+    overlay.RenderTransform(image.RenderTransform());
+    overlay.RenderTransformOrigin(image.RenderTransformOrigin());
+    overlay.Visibility(Visibility::Collapsed);
+    Grid::SetRow(overlay, Grid::GetRow(image));
+    Grid::SetColumn(overlay, Grid::GetColumn(image));
+    Grid::SetRowSpan(overlay, Grid::GetRowSpan(image));
+    Grid::SetColumnSpan(overlay, Grid::GetColumnSpan(image));
+    children.InsertAt(index + 1, overlay);
+    state->overlay = winrt::make_weak(overlay);
+    return state;
+}
+
+winrt::fire_and_forget RenderTintedIconAsync(
+    winrt::weak_ref<Image> weakImage, std::shared_ptr<TintedIconState> state, uint64_t generation) {
+    auto finish = [&](bool ok) {
+        if (state->generation == generation) state->pending = false;
+        (void)ok;
+    };
+    auto image = weakImage.get();
+    if (!image) { finish(false); co_return; }
+    try {
+        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        const double widthDip = image.ActualWidth();
+        const double heightDip = image.ActualHeight();
+        if (widthDip <= 0.0 || heightDip <= 0.0) { finish(false); co_return; }
+        double scale = 1.0;
+        try {
+            auto root = image.XamlRoot();
+            if (root) scale = (std::max)(1.0, static_cast<double>(root.RasterizationScale()));
+        } catch (...) {}
+        const int width = (std::min)(128, (std::max)(1,
+            static_cast<int>(std::lround(widthDip * scale))));
+        const int height = (std::min)(128, (std::max)(1,
+            static_cast<int>(std::lround(heightDip * scale))));
+
+        RenderTargetBitmap rendered;
+        co_await rendered.RenderAsync(image, width, height);
+        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+
+        const int pixelWidth = static_cast<int>(rendered.PixelWidth());
+        const int pixelHeight = static_cast<int>(rendered.PixelHeight());
+        if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
+            finish(false); co_return;
+        }
+        auto sourceBuffer = co_await rendered.GetPixelsAsync();
+        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        const size_t requiredBytes = static_cast<size_t>(pixelWidth) *
+                                     static_cast<size_t>(pixelHeight) * 4;
+        if (sourceBuffer.Length() < requiredBytes) { finish(false); co_return; }
+        BYTE* sourcePixels = nullptr;
+        if (!GetBufferBytes(sourceBuffer, &sourcePixels)) { finish(false); co_return; }
+
+        WriteableBitmap tinted(pixelWidth, pixelHeight);
+        auto targetBuffer = tinted.PixelBuffer();
+        BYTE* targetPixels = nullptr;
+        if (!GetBufferBytes(targetBuffer, &targetPixels)) { finish(false); co_return; }
+        // Premultiplied BGRA: white with the original coverage as alpha.
+        for (size_t i = 0; i < requiredBytes; i += 4) {
+            const BYTE alpha = sourcePixels[i + 3];
+            targetPixels[i + 0] = alpha;
+            targetPixels[i + 1] = alpha;
+            targetPixels[i + 2] = alpha;
+            targetPixels[i + 3] = alpha;
+        }
+        tinted.Invalidate();
+
+        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        auto overlay = state->overlay.get();
+        if (!overlay) { finish(false); co_return; }
+        overlay.Source(tinted);
+        overlay.Visibility(Visibility::Visible);
+        image.Opacity(0.0);
+        state->whiteShown = true;
+        state->readyMode = 1;
+        finish(true);
+    } catch (const winrt::hresult_error& error) {
+        finish(false);
+        std::wstringstream line;
+        line << L"Tray image tint failed: HRESULT=0x" << std::hex
              << static_cast<unsigned long>(error.code());
         Log(line.str());
     } catch (...) {
-        Log(L"Native tray color operation raised an exception.");
+        finish(false);
+        Log(L"Tray image tint failed with an unexpected exception.");
     }
 }
 
+void UpdateTintedIcon(const Image& image, int mode) {
+    auto state = FindTintedIcon(image);
+    if (mode == 0) {
+        if (state) {
+            RestoreTintedIcon(state);
+            g_tintedIcons.erase(std::remove(g_tintedIcons.begin(), g_tintedIcons.end(), state),
+                                g_tintedIcons.end());
+        }
+        return;
+    }
+    if (!state) {
+        state = CreateTintedIconState(image);
+        if (!state) return;
+        g_tintedIcons.push_back(state);
+    }
+
+    const auto source = image.Source();
+    const uintptr_t sourceIdentity = source
+        ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
+    if (sourceIdentity != state->trackedSource) {
+        state->trackedSource = sourceIdentity;
+        state->readyMode = 0;
+        state->pending = false;
+        ++state->generation;
+    }
+
+    if (mode == 2) {
+        // Light background: show the untouched original icon only.
+        if (state->pending || state->whiteShown) {
+            state->pending = false;
+            ++state->generation;
+        }
+        RestoreIconOpacity(state);
+        if (auto overlay = state->overlay.get()) {
+            try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
+        }
+        state->whiteShown = false;
+        state->readyMode = 0;
+        return;
+    }
+
+    // White background: keep an existing ready white overlay while a new
+    // render (if any) is in flight; never blank the icon meanwhile.
+    if (state->whiteShown && state->readyMode == 1 && !state->pending) return;
+    if (state->pending) return;
+    if (!source || image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
+    // RenderTargetBitmap must see the original element; when a previous
+    // white overlay is already visible it stays on top during the render.
+    RestoreIconOpacity(state);
+    state->pending = true;
+    state->readyMode = 0;
+    ++state->generation;
+    RenderTintedIconAsync(winrt::make_weak(image), state, state->generation);
+}
+
+void ScanTrayImages(const UIElement& element, int depth, bool inLanguageImage,
+                    bool inEarTrumpet, bool inWeChat, int mode) {
+    if (depth > 25) return;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        bool nextLanguage = inLanguageImage;
+        bool nextEarTrumpet = inEarTrumpet;
+        bool nextWeChat = inWeChat;
+        if (framework) {
+            const std::wstring frameworkName(framework.Name().c_str());
+            if (frameworkName == L"TrayWhiteImageTintOverlay") return;
+            const auto className = winrt::get_class_name(framework);
+            const std::wstring classText(className.c_str());
+            if (classText == L"SystemTray.LanguageImageIconContent") nextLanguage = true;
+
+            try {
+                const std::wstring accessibleName = winrt::Windows::UI::Xaml::Automation::
+                    AutomationProperties::GetName(framework).c_str();
+                if (accessibleName.find(L"任务栏输入指示") != std::wstring::npos) {
+                    // Windows input-indicator icon (the visible 中/英/A badge),
+                    // regardless of which input method owns it.
+                    nextLanguage = true;
+                }
+                if (ContainsInsensitive(accessibleName, L"eartrumpet") ||
+                    ContainsInsensitive(frameworkName, L"eartrumpet")) {
+                    nextEarTrumpet = true;
+                }
+                if (ContainsInsensitive(accessibleName, L"wechat") ||
+                    accessibleName.find(L"微信") != std::wstring::npos) {
+                    nextWeChat = true;
+                }
+            } catch (...) {}
+
+            if (auto image = framework.try_as<Image>()) {
+                if (nextLanguage || (!nextWeChat && nextEarTrumpet)) {
+                    UpdateTintedIcon(image, mode);
+                }
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) {
+                ScanTrayImages(child, depth + 1, nextLanguage, nextEarTrumpet, nextWeChat, mode);
+            }
+        }
+    } catch (...) {}
+}
+
+void SweepTintedIcons() {
+    g_tintedIcons.erase(
+        std::remove_if(g_tintedIcons.begin(), g_tintedIcons.end(),
+            [](const std::shared_ptr<TintedIconState>& state) {
+                return !state->image.get();
+            }),
+        g_tintedIcons.end());
+}
+
+UIElement FindSystemTrayFrame(const UIElement& element, int depth) {
+    if (depth > 25) return nullptr;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        if (framework) {
+            const auto className = winrt::get_class_name(framework);
+            if (std::wstring(className.c_str()) == L"SystemTray.SystemTrayFrame") {
+                return element;
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) {
+                auto found = FindSystemTrayFrame(child, depth + 1);
+                if (found) return found;
+            }
+        }
+    } catch (...) {}
+    return nullptr;
+}
+
 void ApplyNativeTrayElements(const UIElement& root, int mode) {
+    if (mode == 0) RestoreAllTintedIcons();
+    UIElement tray = FindSystemTrayFrame(root, 0);
+    if (!tray) tray = root;
     int changed = 0;
-    ApplyNativeTrayElementsRecursive(
-        root, 0, mode, false, false, false, false, changed);
+    ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
+    if (mode != 0) {
+        ScanTrayImages(tray, 0, false, false, false, mode);
+        SweepTintedIcons();
+    }
     std::wstringstream summary;
     summary << L"Native tray targets processed/restored: " << changed
-            << L" mode=" << mode;
+            << L" mode=" << mode << L" tintedIcons=" << g_tintedIcons.size();
     Log(summary.str());
 }
 
 void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
-    Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
-                  : L"----- Primary taskbar XAML probe begin -----");
-    if (!traywhite::symbols::kAvailable) {
-        Log(L"Probe refused: no build-matched symbol table was generated.");
-        return;
-    }
-
+    if (!traywhite::symbols::kAvailable) return;
     HMODULE module = GetModuleHandleW(L"taskbar.dll");
     if (!TaskbarPdbMatches(module)) return;
 
@@ -770,40 +901,30 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     const std::uintptr_t getterRva = secondary
         ? traywhite::symbols::kCSecondaryTaskBandGetTaskbarHost
         : traywhite::symbols::kCTaskBandGetTaskbarHost;
-
     if (!RvaInSection(module, static_cast<DWORD>(vtableRva), false) ||
         !RvaInSection(module, static_cast<DWORD>(getterRva), true) ||
         !RvaInSection(module, static_cast<DWORD>(traywhite::symbols::kTaskbarHostFrameHeight), true) ||
         !RvaInSection(module, static_cast<DWORD>(traywhite::symbols::kRefCountBaseDecref), true)) {
-        Log(L"Probe refused: one or more generated RVAs do not belong to expected PE sections.");
+        Log(L"Probe refused: generated RVAs do not belong to expected PE sections.");
         return;
     }
 
     size_t elementOffset = 0;
-    if (!SafeReadFrameElementOffset(traywhite::symbols::kTaskbarHostFrameHeight, &elementOffset)) {
-        Log(L"Probe refused before calling the private taskbar accessor.");
-        return;
-    }
+    if (!SafeReadFrameElementOffset(traywhite::symbols::kTaskbarHostFrameHeight, &elementOffset)) return;
 
     void* taskBandInterface = FindTaskBandInterface(taskbarWindow, secondary, vtableRva);
     if (!taskBandInterface) return;
 
     void* sharedPair[2]{};
-    if (!SafeGetTaskbarHost(taskBandInterface, getterRva, sharedPair)) {
-        Log(L"GetTaskbarHost call did not complete.");
-        return;
-    }
+    if (!SafeGetTaskbarHost(taskBandInterface, getterRva, sharedPair)) return;
     if (!sharedPair[0] || !sharedPair[1]) {
         if (sharedPair[1]) SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
-        Log(L"GetTaskbarHost returned an empty or invalid shared_ptr pair.");
         return;
     }
 
     IUnknown* elementUnknown = nullptr;
     const auto elementAddress = static_cast<BYTE*>(sharedPair[0]) + elementOffset;
-    if (!SafeReadPointer(elementAddress, reinterpret_cast<void**>(&elementUnknown)) ||
-        !elementUnknown) {
-        Log(L"TaskbarHost element IUnknown pointer is not readable.");
+    if (!SafeReadPointer(elementAddress, reinterpret_cast<void**>(&elementUnknown)) || !elementUnknown) {
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
         return;
     }
@@ -815,10 +936,6 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
             winrt::guid_of<winrt::Windows::UI::Xaml::IFrameworkElement>(),
             winrt::put_abi(taskbarElement));
         if (FAILED(query) || !taskbarElement) {
-            std::wstringstream line;
-            line << L"Taskbar element QueryInterface failed: 0x" << std::hex
-                 << static_cast<unsigned long>(query);
-            Log(line.str());
             SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
             return;
         }
@@ -826,44 +943,24 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         XamlRoot root = taskbarElement.XamlRoot();
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
         sharedPair[1] = nullptr;
-        if (!root) {
-            Log(L"Taskbar FrameworkElement returned a null XamlRoot.");
-            return;
-        }
+        if (!root) return;
 
-        Log(L"XamlRoot acquired successfully; targeted clock text operation requested.");
         UIElement content = root.Content();
-        if (!content) {
-            Log(L"XamlRoot.Content is null.");
-            return;
-        }
-        if (mode == 3) {
-            int visited = 0;
-            DumpLog(secondary ? L"===== secondary taskbar XAML tree ====="
-                              : L"===== primary taskbar XAML tree =====");
-            DumpXamlTree(content, 0, visited);
-            DumpLog(L"===== visited=" + std::to_wstring(visited) + L" =====");
-            SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
-            return;
-        }
+        if (!content) return;
+        g_nativeTrayMode = mode;
         int changed = 0;
         ApplyNamedClockText(content, 0, changed, mode);
         ApplyNativeTrayElements(content, mode);
-        std::wstringstream summary;
-        summary << L"Clock text elements changed/restored: " << changed << L" mode=" << mode;
-        Log(summary.str());
     } catch (const winrt::hresult_error& error) {
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
         std::wstringstream line;
-        line << L"XAML Root acquisition failed: HRESULT=0x" << std::hex
+        line << L"XAML Root access failed: HRESULT=0x" << std::hex
              << static_cast<unsigned long>(error.code());
         Log(line.str());
     } catch (...) {
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
-        Log(L"XAML Root acquisition failed with an unexpected exception.");
+        Log(L"XAML Root access failed with an unexpected exception.");
     }
-    Log(secondary ? L"----- Secondary taskbar XAML probe end -----"
-                  : L"----- Primary taskbar XAML probe end -----");
 }
 
 } // namespace
