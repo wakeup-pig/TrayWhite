@@ -837,7 +837,7 @@ void ApplyEarTrumpetImage(const Image& image, int mode, bool forceRefresh) {
 
         SavedImageSource state{};
         state.element = winrt::make_weak(image);
-        state.parent = winrt::make_weak(parent);
+        state.parent = winrt::make_weak(parent.try_as<Panel>());
         state.original = image.Source();
         state.originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
         state.originalOpacityValue = image.Opacity();
