@@ -2,6 +2,8 @@ name: Build TrayWhite (Windows x64)
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [ recovery/native-clock-run81 ]
   push:
     branches: [ main, master, recovery/native-clock-run81 ]
     tags: [ 'v*' ]
