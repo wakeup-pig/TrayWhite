@@ -1955,7 +1955,12 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                     SignalCleanupAcknowledgement(
                         static_cast<DWORD>(call->wParam), call->hwnd);
                 } else {
-                    ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
+                    const int requestedMode = static_cast<int>(call->wParam);
+                    ProbeTaskbar(call->hwnd, secondary, requestedMode);
+                    if (requestedMode == 0) {
+                        SignalCleanupAcknowledgement(
+                            static_cast<DWORD>(call->lParam), call->hwnd);
+                    }
                 }
             }
         }
