@@ -1610,7 +1610,11 @@ void ApplyImeKnownWindowsLayout(
         return;
     }
 
-    if (inImeStack && className == L"SystemTray.TextIconContent") {
+    // Do not require NonActivatableStack here: Windows 11 builds can host
+    // the language indicator TextIconContent outside that named stack. The
+    // exact ContainerGrid/Base/InnerTextBlock path plus the IME glyph whitelist
+    // below keeps this target narrow and avoids recoloring unrelated tray text.
+    if (className == L"SystemTray.TextIconContent") {
         auto container = FindImeDescendantByName(framework, L"ContainerGrid");
         auto base = container
             ? FindImeDescendantByName(container, L"Base")
