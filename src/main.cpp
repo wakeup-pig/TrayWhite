@@ -572,6 +572,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 3: SetMode(Mode::Black); break;
         case 5: DestroyWindow(hwnd); break;
         case 6: ToggleStartup(); break;
+        case 7: HideTrayIcon(); break;
         default: break;
         }
         return 0;

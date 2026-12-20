@@ -1002,9 +1002,13 @@ void RefreshTintedIcons() {
 
     if (auto tray = g_trayRoot.get()) {
         // Switching the input method makes Explorer rebuild or swap the input
-        // indicator's Image. Remove overlays whose Image already left the
-        // tree and rescan every tick, so a rebuilt icon is tinted within one
-        // tick instead of staying untinted until the next 3 s full probe.
+        // indicator: a text glyph (e.g. Microsoft Pinyin 拼/中/英) or an image
+        // (WeChat input method 中/英/A plus its badge). Re-apply the text
+        // colours as well, remove overlays whose Image already left the tree,
+        // and rescan every tick so a rebuilt icon is tinted within one tick
+        // instead of staying dark until the next 3 s full probe.
+        int changed = 0;
+        ApplyNativeTrayElementsRecursive(tray, 0, 1, false, false, false, false, false, changed);
         SweepTintedIcons();
         ScanTrayImages(tray, 0, false, false, false, false, false, 1, slowDue);
         return;
