@@ -1244,10 +1244,6 @@ void ApplyImeAdaptiveParentForeground(const TextBlock& glyph, int mode) {
                 ApplySavedTextForeground(text, mode);
                 if (mode != 0) EnsureImeForegroundObserver(text);
                 ++updated;
-            } else if (auto icon = ancestor.try_as<IconElement>()) {
-                ApplySavedIconForeground(icon, mode);
-                if (mode != 0) EnsureIconForegroundObserver(icon);
-                ++updated;
             }
         }
         std::wstringstream line;
