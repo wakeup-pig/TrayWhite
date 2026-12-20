@@ -523,6 +523,8 @@ bool GetBufferBytes(const winrt::Windows::Storage::Streams::IBuffer& buffer, BYT
     return true;
 }
 
+enum class TintKind { Silhouette, LanguageBadge };
+
 struct TintedIconState {
     winrt::weak_ref<Image> image;
     winrt::weak_ref<Image> overlay;
@@ -535,11 +537,12 @@ struct TintedIconState {
     int lastWidth = 0;
     int lastHeight = 0;
     int lastCovered = 0;
+    int readyMode = 0;
+    TintKind kind = TintKind::Silhouette;
     bool pending = false;
     bool whiteShown = false;
     bool zeroLogged = false;
     bool hotRefresh = false;
-    int readyMode = 0;
 };
 
 std::wstring g_lastTraySummary;
@@ -642,7 +645,8 @@ std::wstring DescribeVisualAncestors(const DependencyObject& start, int levels) 
     return out.str();
 }
 
-std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image, bool hotRefresh) {
+std::shared_ptr<TintedIconState> CreateTintedIconState(
+    const Image& image, bool hotRefresh, TintKind kind) {
     auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
     if (!parent) {
         Log(L"Tray image tint skipped: source image is not hosted by a Grid.");
@@ -666,6 +670,7 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image, bool 
     auto state = std::make_shared<TintedIconState>();
     state->image = winrt::make_weak(image);
     state->hotRefresh = hotRefresh;
+    state->kind = kind;
     state->host = winrt::make_weak(parent.try_as<Panel>());
     state->originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
     state->originalOpacityValue = image.Opacity();
@@ -711,15 +716,21 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image, bool 
 }
 
 winrt::fire_and_forget RenderTintedIconAsync(
-    winrt::weak_ref<Image> weakImage, std::shared_ptr<TintedIconState> state, uint64_t generation) {
+    winrt::weak_ref<Image> weakImage, std::shared_ptr<TintedIconState> state,
+    uint64_t generation, int targetMode) {
     auto finish = [&](bool ok) {
         if (state->generation == generation) state->pending = false;
         (void)ok;
     };
+    auto modeStillValid = [&]() {
+        if (g_nativeTrayMode != targetMode) return false;
+        return state->kind == TintKind::LanguageBadge
+            ? (targetMode == 1 || targetMode == 2) : targetMode == 1;
+    };
     auto image = weakImage.get();
     if (!image) { finish(false); co_return; }
     try {
-        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
         const double widthDip = image.ActualWidth();
         const double heightDip = image.ActualHeight();
         if (widthDip <= 0.0 || heightDip <= 0.0) { finish(false); co_return; }
@@ -735,14 +746,14 @@ winrt::fire_and_forget RenderTintedIconAsync(
 
         // Explorer updates the input-method glyph inside the same ImageSource
         // object, so a ready overlay is re-rendered on every white-mode tick.
-        // The previous white overlay stays visible on top while the original
+        // The previous overlay stays visible on top while the original
         // is made renderable underneath, so a refresh never blanks the icon.
-        const bool wasShown = state->whiteShown && state->readyMode == 1;
+        const bool wasShown = state->whiteShown && state->readyMode == targetMode;
         RestoreIconOpacity(state);
 
         RenderTargetBitmap rendered;
         co_await rendered.RenderAsync(image, width, height);
-        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
 
         const int pixelWidth = static_cast<int>(rendered.PixelWidth());
         const int pixelHeight = static_cast<int>(rendered.PixelHeight());
@@ -751,7 +762,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
             finish(false); co_return;
         }
         auto sourceBuffer = co_await rendered.GetPixelsAsync();
-        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
         const size_t requiredBytes = static_cast<size_t>(pixelWidth) *
                                      static_cast<size_t>(pixelHeight) * 4;
         if (sourceBuffer.Length() < requiredBytes) {
@@ -765,12 +776,19 @@ winrt::fire_and_forget RenderTintedIconAsync(
         }
 
         size_t covered = 0;
-        uint64_t hash = 1469598103934665603ULL;
+        uint64_t hash = 1469598103934665603ULL ^ static_cast<uint64_t>(targetMode);
         for (size_t i = 0; i < requiredBytes; i += 4) {
             const BYTE alpha = sourcePixels[i + 3];
             if (alpha) ++covered;
-            hash ^= static_cast<uint64_t>(alpha);
-            hash *= 1099511628211ULL;
+            if (state->kind == TintKind::LanguageBadge) {
+                for (size_t channel = 0; channel < 4; ++channel) {
+                    hash ^= static_cast<uint64_t>(sourcePixels[i + channel]);
+                    hash *= 1099511628211ULL;
+                }
+            } else {
+                hash ^= static_cast<uint64_t>(alpha);
+                hash *= 1099511628211ULL;
+            }
         }
         if (covered == 0) {
             // The icon bitmap was not ready when rendered; keep the current
@@ -807,17 +825,38 @@ winrt::fire_and_forget RenderTintedIconAsync(
             if (wasShown) image.Opacity(0.0);
             finish(false); co_return;
         }
-        // Premultiplied BGRA: white with the original coverage as alpha.
-        for (size_t i = 0; i < requiredBytes; i += 4) {
-            const BYTE alpha = sourcePixels[i + 3];
-            targetPixels[i + 0] = alpha;
-            targetPixels[i + 1] = alpha;
-            targetPixels[i + 2] = alpha;
-            targetPixels[i + 3] = alpha;
+        // Premultiplied BGRA. Two recolouring styles:
+        //  - Silhouette: white with the original coverage as alpha.
+        //  - LanguageBadge: the green disc and its white glyph swap contrast.
+        //    Green has almost no red and the glyph is white, so with
+        //    premultiplied pixels the white-ness of a pixel is red / alpha.
+        //    Dark background (targetMode 1): white disc, black glyph ->
+        //      premultiplied coverage = alpha - red.
+        //    Light background (targetMode 2): black disc, white glyph ->
+        //      premultiplied coverage = red.
+        if (state->kind == TintKind::LanguageBadge) {
+            for (size_t i = 0; i < requiredBytes; i += 4) {
+                const BYTE alpha = sourcePixels[i + 3];
+                const BYTE red = (std::min)(sourcePixels[i + 2], alpha);
+                const BYTE value = targetMode == 1
+                    ? static_cast<BYTE>(alpha - red) : red;
+                targetPixels[i + 0] = value;
+                targetPixels[i + 1] = value;
+                targetPixels[i + 2] = value;
+                targetPixels[i + 3] = alpha;
+            }
+        } else {
+            for (size_t i = 0; i < requiredBytes; i += 4) {
+                const BYTE alpha = sourcePixels[i + 3];
+                targetPixels[i + 0] = alpha;
+                targetPixels[i + 1] = alpha;
+                targetPixels[i + 2] = alpha;
+                targetPixels[i + 3] = alpha;
+            }
         }
         tinted.Invalidate();
 
-        if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
+        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
         const bool shouldLog = !wasShown || static_cast<int>(covered) != state->lastCovered;
         overlay.Source(tinted);
         overlay.Visibility(Visibility::Visible);
@@ -827,17 +866,18 @@ winrt::fire_and_forget RenderTintedIconAsync(
         state->lastHeight = pixelHeight;
         state->lastCovered = static_cast<int>(covered);
         state->whiteShown = true;
-        state->readyMode = 1;
+        state->readyMode = targetMode;
         finish(true);
         if (shouldLog) {
             std::wstringstream line;
             line << L"Tray icon tint " << (wasShown ? L"updated: " : L"applied: ")
                  << pixelWidth << L"x" << pixelHeight << L" pixels, covered=" << covered
+                 << L", mode=" << targetMode
                  << L", target=" << DescribeVisualAncestors(image, 3);
             Log(line.str());
         }
     } catch (const winrt::hresult_error& error) {
-        if (state->generation == generation && g_nativeTrayMode == 1 && state->whiteShown) {
+        if (state->generation == generation && modeStillValid() && state->whiteShown) {
             try { image.Opacity(0.0); } catch (...) {}
         }
         finish(false);
@@ -846,7 +886,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
              << static_cast<unsigned long>(error.code());
         Log(line.str());
     } catch (...) {
-        if (state->generation == generation && g_nativeTrayMode == 1 && state->whiteShown) {
+        if (state->generation == generation && modeStillValid() && state->whiteShown) {
             try { image.Opacity(0.0); } catch (...) {}
         }
         finish(false);
@@ -854,7 +894,8 @@ winrt::fire_and_forget RenderTintedIconAsync(
     }
 }
 
-void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false) {
+void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
+                      TintKind kind = TintKind::Silhouette) {
     auto state = FindTintedIcon(image);
     if (mode == 0) {
         if (state) {
@@ -864,8 +905,14 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false) {
         }
         return;
     }
+    if (state && state->kind != kind) {
+        RestoreTintedIcon(state);
+        g_tintedIcons.erase(std::remove(g_tintedIcons.begin(), g_tintedIcons.end(), state),
+                            g_tintedIcons.end());
+        state.reset();
+    }
     if (!state) {
-        state = CreateTintedIconState(image, hotRefresh);
+        state = CreateTintedIconState(image, hotRefresh, kind);
         if (!state) return;
         g_tintedIcons.push_back(state);
     } else if (hotRefresh) {
@@ -885,8 +932,9 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false) {
         }
     }
 
-    if (mode == 2) {
-        // Light background: show the untouched original icon only.
+    if (mode == 2 && state->kind == TintKind::Silhouette) {
+        // Light background: the untouched original icon is already dark
+        // enough; only the language badge needs an explicit dark re-render.
         if (state->pending || state->whiteShown || state->readyMode != 0) {
             ++state->generation;
         }
@@ -901,11 +949,17 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false) {
         return;
     }
 
-    if (!source || state->pending) return;
+    if (!source) return;
+    if (state->pending) {
+        // The badge follows mode switches immediately: drop an in-flight
+        // render for the old colour instead of waiting for it.
+        if (state->kind != TintKind::LanguageBadge) return;
+        state->pending = false;
+    }
     if (image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
     state->pending = true;
     ++state->generation;
-    RenderTintedIconAsync(winrt::make_weak(image), state, state->generation);
+    RenderTintedIconAsync(winrt::make_weak(image), state, state->generation, mode);
 }
 
 bool IsImageAttachedToTree(const Image& image) {
@@ -932,12 +986,13 @@ void RefreshTintedIcons() {
         if (!state->hotRefresh && (refreshTick % 4) != 0) continue;
         auto image = state->image.get();
         if (!image || !IsImageAttachedToTree(image)) continue;
-        UpdateTintedIcon(image, 1, state->hotRefresh);
+        UpdateTintedIcon(image, 1, state->hotRefresh, state->kind);
     }
 }
 
 void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
-                    bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat, int mode) {
+                    bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat,
+                    bool inLanguageBadge, int mode) {
     if (depth > 25) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
@@ -945,14 +1000,18 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
         bool nextGlyphContent = inInputGlyphContent;
         bool nextEarTrumpet = inEarTrumpet;
         bool nextWeChat = inWeChat;
+        bool nextLanguageBadge = inLanguageBadge;
         if (framework) {
             const std::wstring frameworkName(framework.Name().c_str());
             if (frameworkName == L"TrayWhiteImageTintOverlay") return;
             const auto className = winrt::get_class_name(framework);
             const std::wstring classText(className.c_str());
             // The language-slot logo (on this machine the WeChat input method
-            // badge) is always left untouched, together with its whole subtree.
-            if (classText == L"SystemTray.LanguageImageIconContent") return;
+            // badge) gets its own two-colour recolouring below; only the
+            // taskbar copy is touched, never the popup's icon.
+            if (classText == L"SystemTray.LanguageImageIconContent") {
+                nextLanguageBadge = true;
+            }
 
             try {
                 const std::wstring accessibleName = winrt::Windows::UI::Xaml::Automation::
@@ -978,7 +1037,9 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
             } catch (...) {}
 
             if (auto image = framework.try_as<Image>()) {
-                if (!nextWeChat && (nextGlyphContent || nextEarTrumpet)) {
+                if (nextLanguageBadge) {
+                    UpdateTintedIcon(image, mode, false, TintKind::LanguageBadge);
+                } else if (!nextWeChat && (nextGlyphContent || nextEarTrumpet)) {
                     UpdateTintedIcon(image, mode, nextGlyphContent);
                 }
             }
@@ -988,7 +1049,7 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) {
                 ScanTrayImages(child, depth + 1, nextIndicator, nextGlyphContent,
-                               nextEarTrumpet, nextWeChat, mode);
+                               nextEarTrumpet, nextWeChat, nextLanguageBadge, mode);
             }
         }
     } catch (...) {}
@@ -1095,7 +1156,7 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
     if (mode != 0) {
-        ScanTrayImages(tray, 0, false, false, false, false, mode);
+        ScanTrayImages(tray, 0, false, false, false, false, false, mode);
         SweepTintedIcons();
     }
     std::wstringstream summary;
