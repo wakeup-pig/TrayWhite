@@ -1,55 +1,59 @@
-# TrayWhite — Windows x64 experimental prototype
+# TrayWhite
 
-> **Status: experimental native clock/date text recoloring. Not a finished tray recoloring utility.**
->
-> The current prototype attempts to recolor the native Windows 11 clock and date text through an Explorer-hosted XAML adapter. It does not yet recolor the native network, volume, or battery glyphs. Compilation success is not proof of runtime compatibility; validate on a test machine before relying on it.
+Windows 11 任务栏托盘图标自动黑白适配小工具：深色任务栏背景用白色图标/文字，浅色任务栏背景用黑色图标/文字。
 
-## Current prototype behavior
+## 工作方式
 
-- Creates a small Win32 notification-area application with Auto / White / Black modes.
-- Registers the executable in the current user's Run key when it starts.
-- In Auto mode, samples a 5-by-3 grid over the primary taskbar surface, estimates median background luminance, and uses hysteresis to select white or black clock/date text. This is an experimental detector and has not been validated for all fullscreen, multi-monitor, wallpaper, or transparency conditions.
-- Attempts to change only the native clock/date XAML TextBlocks named `TimeInnerTextBlock` and `DateInnerTextBlock`.
-- Saves the original Foreground brushes and attempts to restore them when the application exits.
-- Uses a thread-specific Explorer `WH_CALLWNDPROC` hook and a separate `TrayWhiteExplorerAdapter.dll` to perform XAML operations on the taskbar UI thread.
-- Reinitializes the adapter hooks after Explorer broadcasts `TaskbarCreated`.
-- Samples contrast frequently but throttles Explorer color commands to mode changes or a low-frequency recovery refresh.
-- Provides UI Automation and XAML diagnostics, including taskbar window/module information and build-specific taskbar PDB identity checks.
-- Writes timestamped logs to `%LOCALAPPDATA%\\TrayWhite\\traywhite.log`.
+- 后台常驻，无主窗口；右键托盘图标可切换 **自动跟随背景 / 白色 / 黑色 / 退出**。
+- 「自动跟随背景」持续采样任务栏实际底色亮度（带迟滞，避免闪烁），只在状态真正改变时通知 Explorer 更新颜色。
+- 两个文件，无运行库、无安装程序：
+  - `TrayWhite.exe`
+  - `TrayWhiteExplorerAdapter.dll`（必须与 EXE 放在同一文件夹）
+- 首次运行自动写入当前用户的开机启动项（`HKCU\...\Run\TrayWhite`）。
+- 退出时恢复所有被修改的托盘文字/图标与 Explorer 内部状态；不常驻占用 DLL。
 
-## Not implemented or not yet validated
+## 处理范围
 
-- Adaptive foreground targeting for the native volume and network/Wi-Fi glyphs, native language text indicator (`中` / `英` / `A`), and the specifically named EarTrumpet notification icon is implemented as an experimental expansion and still requires on-device validation.
-- EarTrumpet image-backed icons may ignore `Foreground`; in that case the current build logs the attempted target but does not use bitmap overlays or touch other app icons.
-- Runtime confirmation that every target's native foreground can be changed without affecting hover/pressed states or other system-tray items.
-- Reliable EarTrumpet recoloring for image-backed notification icons.
-- Reliable Auto classification across fullscreen applications, multiple monitors, dynamic wallpapers, and all TranslucentTB configurations.
-- Runtime compatibility and stability on Windows 11 26H2 build 26300.10251 with TranslucentTB.
-- Explorer restart and application-exit restoration under real-world repeated use.
-- A single-file EXE distribution. The EXE and `TrayWhiteExplorerAdapter.dll` must remain together in the same directory.
+随背景自动变色的托盘项目：
 
-## Build
+- 时间、日期（作为一组同步切换）
+- 原生 Wi-Fi / 网络图标、原生音量图标
+- 隐藏图标箭头 `^`
+- 输入法状态「中 / 英 / A」图标
+- EarTrumpet 托盘图标
 
-GitHub Actions builds Windows x64 binaries using a hosted Windows runner, CMake, and MSVC. A local Visual Studio installation is not required.
+不处理：
 
-1. Open the repository's **Actions** tab.
-2. Select **Build TrayWhite (Windows x64)**.
-3. Open a successful run and download `TrayWhite-windows-x64-prototype`.
-4. Extract the ZIP.
-5. Keep `TrayWhite.exe` and `TrayWhiteExplorerAdapter.dll` in the same folder, then run `TrayWhite.exe`.
+- 微信及微信输入法的图标 / 徽标保持原色
+- 其他未列出的第三方托盘图标
+- 电池、麦克风图标（本项目不涉及）
 
-## Runtime test guidance
+实现说明：时间、日期、网络/音量字形、`^` 与文本形态的输入法指示直接修改 XAML `TextBlock.Foreground`；「中/英/A」与 EarTrumpet 在当前 Windows 11 上是位图 `Image`，为其叠加一层同尺寸、保留原始透明轮廓的白色剪影（浅色背景时只显示原图），原始 `Image.Source` 与 Explorer 绑定保持不变。
 
-1. Start TrayWhite and verify its notification-area icon appears.
-2. Right-click the icon and test **White** and **Black** separately. Confirm only the native time/date text changes.
-3. Test **Auto** on both dark and light taskbar backgrounds, including fullscreen transitions.
-4. Confirm network, volume, battery, and third-party tray icons remain usable and visually unchanged.
-5. Exit TrayWhite and verify the original clock/date colors return.
-6. Restart Explorer and verify TrayWhite reinitializes without destabilizing the taskbar.
-7. Inspect `%LOCALAPPDATA%\\TrayWhite\\traywhite.log` for adapter errors and target-element counts.
+## 使用
 
-The adapter targets the two named clock/date TextBlocks plus only the explicitly identified native volume/network glyphs, native language text indicator, and EarTrumpet notification icon. It must not recolor arbitrary third-party icons; WeChat icons are explicitly excluded. Battery and microphone remain out of scope.
+1. 从 GitHub Actions 在线构建产出的 Release 页面下载最新包：
+   https://github.com/wakeup-pig/TrayWhite/releases/tag/build-latest
+   （`TrayWhite-Windows-x64.zip`，或单独下载 `TrayWhite.exe` 与 `TrayWhiteExplorerAdapter.dll`）
+2. 解压到任意文件夹（两个文件必须在同一目录），双击 `TrayWhite.exe`。
+3. 右键托盘中的 `TW` 图标可切换模式或退出。
+4. 退出后可直接删除或替换文件夹中的程序文件。
 
-## Engineering safety
+日志：`%LOCALAPPDATA%\TrayWhite\traywhite.log`
 
-The Windows taskbar is hosted by Explorer and contains XAML elements. This prototype uses undocumented, build-sensitive integration points isolated in the adapter. The adapter must refuse unsupported symbol/layout conditions rather than attempting unsafe writes. Do not treat a successful CI build as evidence of runtime correctness, and do not use the prototype as a production utility until it has passed the target-machine tests above.
+## 在线构建
+
+本仓库不要求本机安装 Visual Studio、CMake 或其他开发工具。每次推送到 `recovery/simple` 分支（或 `main` / `recovery/native-clock-run81`）都会由 GitHub Actions 的 Windows 运行器自动编译并发布到 `build-latest` Release：
+
+- `TrayWhite.exe`
+- `TrayWhiteExplorerAdapter.dll`
+- `TrayWhite-Windows-x64.zip`
+- `TrayWhite.exe.sha256`
+- `build.log`（编译日志）
+
+构建前会从 Microsoft 符号服务器读取与运行器 `taskbar.dll` 匹配的 PDB 并生成内部偏移头文件 `src/taskbar_symbols.generated.h`（`tools/check_taskbar_symbols.ps1`）；若符号不匹配则生成关闭状态的占位文件，适配器不做任何修改。
+
+## 注意
+
+- 适配器依赖 Explorer 内部 XAML 结构，仅针对 Windows 11 的目标布局；Windows 大版本更新后可能需要重新验证。
+- CI 编译成功只代表构建通过，颜色效果请以实际桌面背景切换为准。
