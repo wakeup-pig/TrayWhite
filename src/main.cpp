@@ -974,6 +974,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 << L" executable=\"" << executablePath
                 << L"\". Experimental native clock text coloring build.";
         Log(startup.str());
+        DeleteFileW((DataDir() + L"\\xamltree.log").c_str());
+        ProbeAllTaskbarXaml(3);
         return 0;
     }
     case WM_TIMER: {
