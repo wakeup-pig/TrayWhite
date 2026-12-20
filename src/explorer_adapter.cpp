@@ -442,10 +442,6 @@ void ApplyNativeTrayElementsRecursive(
                 accessibleName = winrt::Windows::UI::Xaml::Automation::
                     AutomationProperties::GetName(framework).c_str();
             } catch (...) {}
-            if (accessibleName.find(L"任务栏输入指示") != std::wstring::npos) {
-                nextLanguageText = true;
-            }
-
             if (ContainsInsensitive(accessibleName, L"wechat") ||
                 ContainsInsensitive(frameworkName, L"wechat") ||
                 accessibleName.find(L"微信") != std::wstring::npos ||
@@ -661,6 +657,7 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {
     Grid::SetColumnSpan(overlay, Grid::GetColumnSpan(image));
     children.InsertAt(index + 1, overlay);
     state->overlay = winrt::make_weak(overlay);
+    Log(L"Tray image tint overlay created for a LanguageImageIconContent / EarTrumpet image.");
     return state;
 }
 
@@ -812,11 +809,6 @@ void ScanTrayImages(const UIElement& element, int depth, bool inLanguageImage,
             try {
                 const std::wstring accessibleName = winrt::Windows::UI::Xaml::Automation::
                     AutomationProperties::GetName(framework).c_str();
-                if (accessibleName.find(L"任务栏输入指示") != std::wstring::npos) {
-                    // Windows input-indicator icon (the visible 中/英/A badge),
-                    // regardless of which input method owns it.
-                    nextLanguage = true;
-                }
                 if (ContainsInsensitive(accessibleName, L"eartrumpet") ||
                     ContainsInsensitive(frameworkName, L"eartrumpet")) {
                     nextEarTrumpet = true;
