@@ -1096,7 +1096,13 @@ winrt::fire_and_forget RenderTintedIconAsync(
         // The previous overlay stays visible on top while the original
         // is made renderable underneath, so a refresh never blanks the icon.
         const bool wasShown = state->whiteShown && state->readyMode == targetMode;
-        RestoreIconOpacity(state);
+        auto oldOverlay = state->overlay.get();
+        // A badge that is already showing the opposite colour rendition keeps
+        // the original hidden while the new bitmap renders, so the old badge
+        // stays on screen until the crossfade takes over.
+        const bool badgeSwitching = state->kind == TintKind::LanguageBadge && state->whiteShown &&
+            state->everShown && state->readyMode != targetMode && oldOverlay && oldOverlay.Source();
+        if (!badgeSwitching) RestoreIconOpacity(state);
 
         RenderTargetBitmap rendered;
         co_await rendered.RenderAsync(image, width, height);
@@ -1217,7 +1223,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
             if (state->fadeActive && state->fadeKind == FadeKind::BadgeCrossfade) {
                 FinishBadgeFade(state);
             }
-            const bool modeChanged = wasShown && state->readyMode != targetMode;
+            const bool modeChanged = badgeSwitching || (wasShown && state->readyMode != targetMode);
             const auto oldSource = overlay.Source();
             if (modeChanged && oldSource && StartBadgeCrossfade(state, oldSource)) {
                 overlay.Source(tinted);
