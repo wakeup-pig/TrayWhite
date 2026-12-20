@@ -1002,10 +1002,13 @@ void SweepTintedIcons() {
 }
 
 bool IsTrackedOverlay(const UIElement& element) {
-    const auto identity = winrt::get_abi(element);
+    // Compare as the same projected type: the ABI pointers of different
+    // interfaces on one WinRT object (UIElement vs Image) are not equal.
+    auto image = element.try_as<Image>();
+    if (!image) return false;
     for (const auto& state : g_tintedIcons) {
         auto overlay = state->overlay.get();
-        if (overlay && winrt::get_abi(overlay) == identity) return true;
+        if (overlay && overlay == image) return true;
     }
     return false;
 }
