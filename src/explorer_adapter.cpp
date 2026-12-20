@@ -852,8 +852,12 @@ void ConfigureOverlayLike(Image& overlay, const Image& image) {
         auto transform = image.RenderTransform();
         if (transform) {
             const std::wstring transformClass(winrt::get_class_name(transform).c_str());
-            Log(L"Overlay source transform: " + transformClass);
-            if (transformClass == L"Windows.UI.Xaml.Media.TranslateTransform") {
+            if (transformClass == L"Windows.UI.Xaml.Media.MatrixTransform") {
+                auto source = transform.try_as<winrt::Windows::UI::Xaml::Media::MatrixTransform>();
+                winrt::Windows::UI::Xaml::Media::MatrixTransform copy;
+                copy.Matrix(source.Matrix());
+                overlay.RenderTransform(copy);
+            } else if (transformClass == L"Windows.UI.Xaml.Media.TranslateTransform") {
                 auto source = transform.try_as<winrt::Windows::UI::Xaml::Media::TranslateTransform>();
                 winrt::Windows::UI::Xaml::Media::TranslateTransform copy;
                 copy.X(source.X());
@@ -878,8 +882,6 @@ void ConfigureOverlayLike(Image& overlay, const Image& image) {
         }
         auto clip = image.Clip();
         if (clip) {
-            const std::wstring clipClass(winrt::get_class_name(clip).c_str());
-            Log(L"Overlay source clip: " + clipClass);
             if (auto rectangle = clip.try_as<winrt::Windows::UI::Xaml::Media::RectangleGeometry>()) {
                 winrt::Windows::UI::Xaml::Media::RectangleGeometry copy;
                 copy.Rect(rectangle.Rect());

@@ -404,7 +404,10 @@ Mode EffectiveMode() {
 void ReleaseExplorerHooks() {
     for (auto& state : g_explorerHooks) {
         if (state.hook) UnhookWindowsHookEx(state.hook);
-        if (state.module) FreeLibrary(state.module);
+        // The adapter module stays loaded until this short-lived process
+        // exits: unloading it right after removing the last hook made
+        // Explorer's XAML tear down tray visuals while the module was going
+        // away and crash. Explorer unmaps its own copy once no hook remains.
     }
     g_explorerHooks.clear();
 }
