@@ -1378,6 +1378,16 @@ void ApplyNativeTrayElementsRecursive(
 
             const std::wstring frameworkName(name.c_str());
 
+            // Use the same stable XAML path used by the Windows 11 taskbar
+            // inspection tools: LanguageInnerTextBlock > InnerTextBlock for
+            // the main language indicator, and TextIconContent > ContainerGrid
+            // > Base > InnerTextBlock for supplementary IME glyphs.
+            if (!nextWeChat) {
+                ApplyImeKnownWindowsLayout(
+                    framework, className, frameworkName, insideImeStack,
+                    mode, changed);
+            }
+
             // Windows 11 exposes the actual 中 / 英 / A label on this named
             // AdaptiveTextBlock parent. Setting only its child TextBlock was
             // insufficient on builds where the adaptive parent reapplies its
@@ -1529,6 +1539,75 @@ void ApplyNativeTrayElementsRecursive(
         Log(line.str());
     } catch (...) {
         Log(L"Native tray color operation raised an exception.");
+    }
+}
+
+FrameworkElement FindImeDescendantByName(
+    const UIElement& root, const wchar_t* targetName, int depth = 0) {
+    if (!root || depth > 18) return nullptr;
+    try {
+        auto framework = root.try_as<FrameworkElement>();
+        if (framework && framework.Name() == targetName) return framework;
+        const int count = VisualTreeHelper::GetChildrenCount(root);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(root, i).try_as<UIElement>();
+            if (!child) continue;
+            auto found = FindImeDescendantByName(child, targetName, depth + 1);
+            if (found) return found;
+        }
+    } catch (...) {}
+    return nullptr;
+}
+
+void ApplyImeTextElement(const FrameworkElement& adaptiveText, int mode, int& changed) {
+    if (!adaptiveText) return;
+    if (auto control = adaptiveText.try_as<Control>()) {
+        ApplySavedControlForeground(control, mode);
+        if (mode != 0) EnsureControlForegroundObserver(control);
+        ++changed;
+    }
+    auto inner = FindImeDescendantByName(adaptiveText, L"InnerTextBlock");
+    if (auto text = inner.try_as<TextBlock>()) {
+        ApplySavedTextForeground(text, mode);
+        if (mode != 0) EnsureImeForegroundObserver(text);
+        ++changed;
+    }
+}
+
+void ApplyImeKnownWindowsLayout(
+    const FrameworkElement& framework, const std::wstring& className,
+    const std::wstring& name, bool inImeStack, int mode, int& changed) {
+    if (name == L"LanguageInnerTextBlock") {
+        ApplyImeTextElement(framework, mode, changed);
+        Log(L"IME main indicator targeted by exact LanguageInnerTextBlock path.");
+        return;
+    }
+
+    if (className == L"SystemTray.LanguageTextIconContent") {
+        auto adaptive = FindImeDescendantByName(framework, L"LanguageInnerTextBlock");
+        if (adaptive) {
+            ApplyImeTextElement(adaptive, mode, changed);
+            Log(L"IME main indicator targeted through LanguageTextIconContent.");
+        }
+        return;
+    }
+
+    if (inImeStack && className == L"SystemTray.TextIconContent") {
+        auto container = FindImeDescendantByName(framework, L"ContainerGrid");
+        auto base = container
+            ? FindImeDescendantByName(container, L"Base")
+            : FrameworkElement{ nullptr };
+        auto inner = base
+            ? FindImeDescendantByName(base, L"InnerTextBlock")
+            : FrameworkElement{ nullptr };
+        auto text = inner.try_as<TextBlock>();
+        if (text) {
+            const std::wstring glyph(text.Text().c_str());
+            if (IsImeStatusGlyph(glyph) || IsImeStatusText(glyph)) {
+                ApplyImeTextElement(base, mode, changed);
+                Log(L"IME supplementary indicator targeted by ContainerGrid/Base/InnerTextBlock path.");
+            }
+        }
     }
 }
 
