@@ -1676,16 +1676,16 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     Log(summary.str());
 }
 
-void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
+bool ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     Log(secondary ? L"----- Secondary taskbar XAML probe begin -----"
                   : L"----- Primary taskbar XAML probe begin -----");
     if (!traywhite::symbols::kAvailable) {
         Log(L"Probe refused: no build-matched symbol table was generated.");
-        return;
+        return false;
     }
 
     HMODULE module = GetModuleHandleW(L"taskbar.dll");
-    if (!TaskbarPdbMatches(module)) return;
+    if (!TaskbarPdbMatches(module)) return false;
 
     const std::uintptr_t vtableRva = secondary
         ? traywhite::symbols::kCSecondaryTaskBandVtable
@@ -1699,27 +1699,27 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         !RvaInSection(module, static_cast<DWORD>(traywhite::symbols::kTaskbarHostFrameHeight), true) ||
         !RvaInSection(module, static_cast<DWORD>(traywhite::symbols::kRefCountBaseDecref), true)) {
         Log(L"Probe refused: one or more generated RVAs do not belong to expected PE sections.");
-        return;
+        return false;
     }
 
     size_t elementOffset = 0;
     if (!SafeReadFrameElementOffset(traywhite::symbols::kTaskbarHostFrameHeight, &elementOffset)) {
         Log(L"Probe refused before calling the private taskbar accessor.");
-        return;
+        return false;
     }
 
     void* taskBandInterface = FindTaskBandInterface(taskbarWindow, secondary, vtableRva);
-    if (!taskBandInterface) return;
+    if (!taskBandInterface) return false;
 
     void* sharedPair[2]{};
     if (!SafeGetTaskbarHost(taskBandInterface, getterRva, sharedPair)) {
         Log(L"GetTaskbarHost call did not complete.");
-        return;
+        return false;
     }
     if (!sharedPair[0] || !sharedPair[1]) {
         if (sharedPair[1]) SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
         Log(L"GetTaskbarHost returned an empty or invalid shared_ptr pair.");
-        return;
+        return false;
     }
 
     IUnknown* elementUnknown = nullptr;
@@ -1728,7 +1728,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         !elementUnknown) {
         Log(L"TaskbarHost element IUnknown pointer is not readable.");
         SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
-        return;
+        return false;
     }
 
     try {
@@ -1743,7 +1743,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
                  << static_cast<unsigned long>(query);
             Log(line.str());
             SafeDecref(sharedPair[1], traywhite::symbols::kRefCountBaseDecref);
-            return;
+            return false;
         }
 
         XamlRoot root = taskbarElement.XamlRoot();
@@ -1751,14 +1751,14 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
         sharedPair[1] = nullptr;
         if (!root) {
             Log(L"Taskbar FrameworkElement returned a null XamlRoot.");
-            return;
+            return false;
         }
 
         Log(L"XamlRoot acquired successfully; targeted clock text operation requested.");
         UIElement content = root.Content();
         if (!content) {
             Log(L"XamlRoot.Content is null.");
-            return;
+            return false;
         }
         int changed = 0;
         ApplyNamedClockText(content, 0, changed, mode);
@@ -1778,6 +1778,7 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
     }
     Log(secondary ? L"----- Secondary taskbar XAML probe end -----"
                   : L"----- Primary taskbar XAML probe end -----");
+    return true;
 }
 
 void SignalCleanupAcknowledgement(DWORD requesterPid, HWND taskbarWindow) {
@@ -1956,10 +1957,13 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                         static_cast<DWORD>(call->wParam), call->hwnd);
                 } else {
                     const int requestedMode = static_cast<int>(call->wParam);
-                    ProbeTaskbar(call->hwnd, secondary, requestedMode);
-                    if (requestedMode == 0) {
+                    const bool probeCompleted =
+                        ProbeTaskbar(call->hwnd, secondary, requestedMode);
+                    if (requestedMode == 0 && probeCompleted) {
                         SignalCleanupAcknowledgement(
                             static_cast<DWORD>(call->lParam), call->hwnd);
+                    } else if (requestedMode == 0) {
+                        Log(L"Standalone restore did not complete XAML traversal; no success acknowledgement sent.");
                     }
                 }
             }
