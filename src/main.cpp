@@ -23,7 +23,10 @@ namespace {
 constexpr wchar_t kClass[] = L"TrayWhiteMainWindow";
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
-constexpr ULONGLONG kRefreshIntervalMs = 400;
+// The sample timer runs every 50 ms, but the Explorer side is only contacted
+// when the decision changes or on this slow heartbeat (to pick up tray icons
+// that appeared or were rebuilt since the last pass).
+constexpr ULONGLONG kRefreshIntervalMs = 3000;
 
 enum class Mode { Auto, White, Black };
 Mode g_mode = Mode::Auto;
@@ -427,6 +430,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TRAY:
         if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) ShowMenu(hwnd);
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case 1: SetMode(Mode::Auto); break;
+        case 2: SetMode(Mode::White); break;
+        case 3: SetMode(Mode::Black); break;
+        case 5: DestroyWindow(hwnd); break;
+        default: break;
+        }
         return 0;
     case WM_DESTROY:
         Log(L"Exit requested; restoring taskbar and tray icon colours.");

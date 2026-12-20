@@ -530,8 +530,11 @@ struct TintedIconState {
     uint64_t generation = 0;
     bool pending = false;
     bool whiteShown = false;
+    bool zeroLogged = false;
     int readyMode = 0;
 };
+
+std::wstring g_lastTraySummary;
 
 std::vector<std::shared_ptr<TintedIconState>> g_tintedIcons;
 
@@ -706,13 +709,29 @@ winrt::fire_and_forget RenderTintedIconAsync(
         BYTE* targetPixels = nullptr;
         if (!GetBufferBytes(targetBuffer, &targetPixels)) { finish(false); co_return; }
         // Premultiplied BGRA: white with the original coverage as alpha.
+        size_t covered = 0;
         for (size_t i = 0; i < requiredBytes; i += 4) {
             const BYTE alpha = sourcePixels[i + 3];
+            if (alpha) ++covered;
             targetPixels[i + 0] = alpha;
             targetPixels[i + 1] = alpha;
             targetPixels[i + 2] = alpha;
             targetPixels[i + 3] = alpha;
         }
+        if (covered == 0) {
+            // The icon bitmap was not ready when rendered; keep the original
+            // visible and try again on the next refresh.
+            if (!state->zeroLogged) {
+                state->zeroLogged = true;
+                std::wstringstream line;
+                line << L"Tray image tint produced an empty bitmap (" << pixelWidth << L"x"
+                     << pixelHeight << L"); retrying later.";
+                Log(line.str());
+            }
+            finish(false);
+            co_return;
+        }
+        state->zeroLogged = false;
         tinted.Invalidate();
 
         if (state->generation != generation || g_nativeTrayMode != 1) { finish(false); co_return; }
@@ -724,6 +743,12 @@ winrt::fire_and_forget RenderTintedIconAsync(
         state->whiteShown = true;
         state->readyMode = 1;
         finish(true);
+        {
+            std::wstringstream line;
+            line << L"Tray icon tint applied: " << pixelWidth << L"x" << pixelHeight
+                 << L" pixels, covered=" << covered << L".";
+            Log(line.str());
+        }
     } catch (const winrt::hresult_error& error) {
         finish(false);
         std::wstringstream line;
@@ -759,6 +784,7 @@ void UpdateTintedIcon(const Image& image, int mode) {
         state->trackedSource = sourceIdentity;
         state->readyMode = 0;
         state->pending = false;
+        state->zeroLogged = false;
         ++state->generation;
     }
 
@@ -785,6 +811,10 @@ void UpdateTintedIcon(const Image& image, int mode) {
     // RenderTargetBitmap must see the original element; when a previous
     // white overlay is already visible it stays on top during the render.
     RestoreIconOpacity(state);
+    state->whiteShown = false;
+    if (auto overlay = state->overlay.get()) {
+        try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
+    }
     state->pending = true;
     state->readyMode = 0;
     ++state->generation;
@@ -879,7 +909,11 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     std::wstringstream summary;
     summary << L"Native tray targets processed/restored: " << changed
             << L" mode=" << mode << L" tintedIcons=" << g_tintedIcons.size();
-    Log(summary.str());
+    const std::wstring summaryText = summary.str();
+    if (summaryText != g_lastTraySummary) {
+        g_lastTraySummary = summaryText;
+        Log(summaryText);
+    }
 }
 
 void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
