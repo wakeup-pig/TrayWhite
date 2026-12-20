@@ -537,6 +537,7 @@ struct TintedIconState {
     bool pending = false;
     bool whiteShown = false;
     bool zeroLogged = false;
+    bool hotRefresh = false;
     int readyMode = 0;
 };
 
@@ -640,7 +641,7 @@ std::wstring DescribeVisualAncestors(const DependencyObject& start, int levels) 
     return out.str();
 }
 
-std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {
+std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image, bool hotRefresh) {
     auto parent = VisualTreeHelper::GetParent(image).try_as<Grid>();
     if (!parent) {
         Log(L"Tray image tint skipped: source image is not hosted by a Grid.");
@@ -663,6 +664,7 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(const Image& image) {
 
     auto state = std::make_shared<TintedIconState>();
     state->image = winrt::make_weak(image);
+    state->hotRefresh = hotRefresh;
     state->host = winrt::make_weak(parent.try_as<Panel>());
     state->originalOpacity = image.ReadLocalValue(UIElement::OpacityProperty());
     state->originalOpacityValue = image.Opacity();
@@ -849,7 +851,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
     }
 }
 
-void UpdateTintedIcon(const Image& image, int mode) {
+void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false) {
     auto state = FindTintedIcon(image);
     if (mode == 0) {
         if (state) {
@@ -860,9 +862,11 @@ void UpdateTintedIcon(const Image& image, int mode) {
         return;
     }
     if (!state) {
-        state = CreateTintedIconState(image);
+        state = CreateTintedIconState(image, hotRefresh);
         if (!state) return;
         g_tintedIcons.push_back(state);
+    } else if (hotRefresh) {
+        state->hotRefresh = true;
     }
 
     const auto source = image.Source();
@@ -915,12 +919,17 @@ bool IsImageAttachedToTree(const Image& image) {
 // without waiting for the next full XAML scan.
 void RefreshTintedIcons() {
     if (g_nativeTrayMode != 1 || g_tintedIcons.empty()) return;
+    static uint64_t refreshTick = 0;
+    ++refreshTick;
     std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
     for (const auto& state : snapshot) {
         if (g_nativeTrayMode != 1) break;
+        // The input-method glyph can change on any key press; the other
+        // tracked icons only change rarely, so refresh them every 4th tick.
+        if (!state->hotRefresh && (refreshTick % 4) != 0) continue;
         auto image = state->image.get();
         if (!image || !IsImageAttachedToTree(image)) continue;
-        UpdateTintedIcon(image, 1);
+        UpdateTintedIcon(image, 1, state->hotRefresh);
     }
 }
 
@@ -967,7 +976,7 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
 
             if (auto image = framework.try_as<Image>()) {
                 if (!nextWeChat && (nextGlyphContent || nextEarTrumpet)) {
-                    UpdateTintedIcon(image, mode);
+                    UpdateTintedIcon(image, mode, nextGlyphContent);
                 }
             }
         }
