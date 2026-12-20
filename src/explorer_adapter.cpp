@@ -1780,6 +1780,21 @@ void ProbeTaskbar(HWND taskbarWindow, bool secondary, int mode) {
                   : L"----- Primary taskbar XAML probe end -----");
 }
 
+void SignalCleanupAcknowledgement(DWORD requesterPid, HWND taskbarWindow) {
+    if (!requesterPid || !taskbarWindow) return;
+    wchar_t eventName[160]{};
+    swprintf_s(eventName, L"Local\\TrayWhite.CleanupAck.%lu.%p",
+        requesterPid, taskbarWindow);
+    HANDLE acknowledgement = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (acknowledgement) {
+        SetEvent(acknowledgement);
+        CloseHandle(acknowledgement);
+        Log(L"Cleanup acknowledgement signalled to TrayWhite controller.");
+    } else {
+        Log(L"Cleanup completed, but controller acknowledgement event could not be opened.");
+    }
+}
+
 void CleanupAdapterCallbacks(HWND taskbarWindow) {
     InterlockedExchange(&g_adapterShuttingDown, 1);
     g_nativeTrayMode = 0;
@@ -1937,6 +1952,8 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
                     Log(L"Exit restore pass: reapplying original taskbar properties before adapter teardown.");
                     ProbeTaskbar(call->hwnd, secondary, 0);
                     CleanupAdapterCallbacks(call->hwnd);
+                    SignalCleanupAcknowledgement(
+                        static_cast<DWORD>(call->wParam), call->hwnd);
                 } else {
                     ProbeTaskbar(call->hwnd, secondary, static_cast<int>(call->wParam));
                 }
