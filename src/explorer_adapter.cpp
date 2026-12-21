@@ -25,7 +25,6 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/base.h>
 #include "taskbar_symbols.generated.h"
-#include "wechat_badge.generated.h"
 
 struct __declspec(uuid("905A0FEF-BC53-11DF-8C49-001E4FC686DA")) ITrayWhiteBufferByteAccess : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Buffer(BYTE** value) = 0;
@@ -1112,81 +1111,6 @@ void OnAnimationTick() {
     } catch (...) {}
 }
 
-// ---------------------------------------------------------------------------
-// WeChat input method ring badge (SystemTray.LanguageImageIconContent)
-//
-// The stock tray badge is a full-bleed solid disc with the glyph knocked out.
-// The replacement keeps the same glyph and footprint but turns the disc into
-// an outline ring in a single colour: black ring + black glyph on a light
-// taskbar (mode 2), white ring + white glyph on a dark one (mode 1). It is
-// rasterised from vector data so it stays crisp at any tray bitmap size.
-// ---------------------------------------------------------------------------
-
-namespace wechat_badge = traywhite::wechat_badge;
-
-bool PointInWeChatGlyph(double x, double y) {
-    constexpr int count = wechat_badge::kGlyphPointCount;
-    const double inverse = 1.0 / static_cast<double>(wechat_badge::kGlyphQuant);
-    bool inside = false;
-    for (int i = 0, j = count - 1; i < count; j = i++) {
-        const double xi = wechat_badge::kGlyphPolygon[i].x * inverse;
-        const double yi = wechat_badge::kGlyphPolygon[i].y * inverse;
-        const double xj = wechat_badge::kGlyphPolygon[j].x * inverse;
-        const double yj = wechat_badge::kGlyphPolygon[j].y * inverse;
-        if (((yi > y) != (yj > y)) &&
-            (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) {
-            inside = !inside;
-        }
-    }
-    return inside;
-}
-
-// Canvas-space coverage (0 or 1) of the ring and glyph, 256 units square.
-bool WeChatBadgeSample(double x, double y) {
-    constexpr double center = wechat_badge::kCenter;
-    const double dx = x - center;
-    const double dy = y - center;
-    const double outer = wechat_badge::kRingOuterRadius;
-    const double inner = outer - wechat_badge::kRingStroke;
-    const double d2 = dx * dx + dy * dy;
-    if (d2 <= outer * outer && d2 >= inner * inner) return true;
-    // Glyph bounding box (canvas units) for a cheap early-out.
-    if (x < 54.0 || x > 202.0 || y < 66.0 || y > 189.0) return false;
-    return PointInWeChatGlyph(x, y);
-}
-
-void RenderWeChatBadge(BYTE* target, int width, int height, int mode) {
-    constexpr int ss = 12;  // subsamples per axis: 145 coverage levels
-    constexpr double total = static_cast<double>(ss * ss);
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            int hits = 0;
-            for (int sy = 0; sy < ss; ++sy) {
-                const double uy = (y + (sy + 0.5) / ss) * 256.0 / height;
-                for (int sx = 0; sx < ss; ++sx) {
-                    const double ux = (x + (sx + 0.5) / ss) * 256.0 / width;
-                    if (WeChatBadgeSample(ux, uy)) ++hits;
-                }
-            }
-            const BYTE coverage = static_cast<BYTE>(std::lround(hits * 255.0 / total));
-            const size_t index = (static_cast<size_t>(y) * width + x) * 4;
-            if (mode == 1) {
-                // White glyph on a dark taskbar: premultiplied white.
-                target[index + 0] = coverage;
-                target[index + 1] = coverage;
-                target[index + 2] = coverage;
-                target[index + 3] = coverage;
-            } else {
-                // Black glyph on a light taskbar: premultiplied black.
-                target[index + 0] = 0;
-                target[index + 1] = 0;
-                target[index + 2] = 0;
-                target[index + 3] = coverage;
-            }
-        }
-    }
-}
-
 winrt::fire_and_forget RenderTintedIconAsync(
     winrt::weak_ref<Image> weakImage, std::shared_ptr<TintedIconState> state,
     uint64_t generation, int targetMode) {
@@ -1254,7 +1178,6 @@ winrt::fire_and_forget RenderTintedIconAsync(
         }
 
         size_t covered = 0;
-        size_t greenPixels = 0;  // WeChat input method badge signature (green disc)
         uint64_t hash = 1469598103934665603ULL ^ static_cast<uint64_t>(targetMode);
         for (size_t i = 0; i < requiredBytes; i += 4) {
             const BYTE alpha = sourcePixels[i + 3];
@@ -1264,20 +1187,11 @@ winrt::fire_and_forget RenderTintedIconAsync(
                     hash ^= static_cast<uint64_t>(sourcePixels[i + channel]);
                     hash *= 1099511628211ULL;
                 }
-                // Premultiplied BGRA: the stock WeChat badge is a green disc
-                // (high green, low red). Other input-method logos in this slot
-                // keep the original recolouring below.
-                if (alpha >= 128 && sourcePixels[i + 1] >= 150 &&
-                    static_cast<int>(sourcePixels[i + 1]) - static_cast<int>(sourcePixels[i + 2]) >= 60) {
-                    ++greenPixels;
-                }
             } else {
                 hash ^= static_cast<uint64_t>(alpha);
                 hash *= 1099511628211ULL;
             }
         }
-        const bool wechatRingBadge =
-            state->kind == TintKind::LanguageBadge && greenPixels >= 24;
         if (covered == 0) {
             // The icon bitmap was not ready when rendered; keep the current
             // visuals and try again on the next refresh.
@@ -1319,30 +1233,25 @@ winrt::fire_and_forget RenderTintedIconAsync(
             if (wasShown) image.Opacity(0.0);
             finish(false); co_return;
         }
-        // Premultiplied BGRA. Three rendering styles:
+        // Premultiplied BGRA. Two recolouring styles:
         //  - Silhouette: white with the original coverage as alpha.
-        //  - WeChat ring badge: vector ring outline + glyph in one colour,
-        //    black for a light taskbar and white for a dark one.
-        //  - LanguageBadge fallback (other logos): the green disc and its white
-        //    glyph swap contrast. Green has almost no red and the glyph is
-        //    white, so with premultiplied pixels the white-ness of a pixel is
-        //    red / alpha. Dark background (targetMode 1): white disc, black
-        //    glyph -> premultiplied coverage = alpha - red. Light background
-        //    (targetMode 2): black disc, white glyph -> coverage = red.
+        //  - LanguageBadge: the green disc and its white glyph swap contrast.
+        //    Green has almost no red and the glyph is white, so with
+        //    premultiplied pixels the white-ness of a pixel is red / alpha.
+        //    Dark background (targetMode 1): white disc, black glyph ->
+        //      premultiplied coverage = alpha - red.
+        //    Light background (targetMode 2): black disc, white glyph ->
+        //      premultiplied coverage = red.
         if (state->kind == TintKind::LanguageBadge) {
-            if (wechatRingBadge) {
-                RenderWeChatBadge(targetPixels, pixelWidth, pixelHeight, targetMode);
-            } else {
-                for (size_t i = 0; i < requiredBytes; i += 4) {
-                    const BYTE alpha = sourcePixels[i + 3];
-                    const BYTE red = (std::min)(sourcePixels[i + 2], alpha);
-                    const BYTE value = targetMode == 1
-                        ? static_cast<BYTE>(alpha - red) : red;
-                    targetPixels[i + 0] = value;
-                    targetPixels[i + 1] = value;
-                    targetPixels[i + 2] = value;
-                    targetPixels[i + 3] = alpha;
-                }
+            for (size_t i = 0; i < requiredBytes; i += 4) {
+                const BYTE alpha = sourcePixels[i + 3];
+                const BYTE red = (std::min)(sourcePixels[i + 2], alpha);
+                const BYTE value = targetMode == 1
+                    ? static_cast<BYTE>(alpha - red) : red;
+                targetPixels[i + 0] = value;
+                targetPixels[i + 1] = value;
+                targetPixels[i + 2] = value;
+                targetPixels[i + 3] = alpha;
             }
         } else {
             for (size_t i = 0; i < requiredBytes; i += 4) {
@@ -1438,7 +1347,6 @@ winrt::fire_and_forget RenderTintedIconAsync(
             line << L"Tray icon tint " << (wasShown ? L"updated: " : L"applied: ")
                  << pixelWidth << L"x" << pixelHeight << L" pixels, covered=" << covered
                  << L", mode=" << targetMode
-                 << (wechatRingBadge ? L", wechat-ring-badge" : L"")
                  << L", target=" << DescribeVisualAncestors(image, 3);
             Log(line.str());
         }
