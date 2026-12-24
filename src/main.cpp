@@ -7,6 +7,8 @@
 // happens inside Explorer; this process never draws over the taskbar.
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <taskschd.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -28,6 +30,7 @@ constexpr int kAppIconResource = 101;
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
 constexpr WPARAM kWhiteRefreshFlag = 0x100;
+constexpr wchar_t kLogonTaskName[] = L"TrayWhite";
 // The sample timer runs every 16 ms (one display frame) so a background change
 // is noticed immediately and the own tray icon can fade at frame rate. The
 // Explorer side is only contacted when the decision changes or on this slow
@@ -63,6 +66,11 @@ double g_iconFrom = 1.0;
 double g_iconTo = 1.0;
 double g_iconFadeStart = 0.0;
 bool g_iconFading = false;
+ULONGLONG g_launchTick = 0;
+bool g_explorerHooked = false;
+ULONGLONG g_lastAttachAttempt = 0;
+bool g_startupSyncDone = false;
+bool g_firstAttachLogged = false;
 
 struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
 std::vector<ExplorerHookState> g_explorerHooks;
@@ -124,7 +132,171 @@ bool SetStartup(bool enabled) {
         if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
     }
     RegCloseKey(key);
-    return rc == ERROR_SUCCESS;
+    if (rc != ERROR_SUCCESS) return false;
+    // Keep the Run fallback approved: Task Manager's startup toggles write a
+    // 12-byte "enabled" record (0x02 + eleven zero bytes). Without it Windows
+    // may throttle or disable the entry after a boot-time tune-up.
+    HKEY approved{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+            0, nullptr, 0, KEY_SET_VALUE, nullptr, &approved, nullptr) == ERROR_SUCCESS) {
+        if (enabled) {
+            BYTE data[12] = { 0x02 };
+            RegSetValueExW(approved, L"TrayWhite", 0, REG_BINARY, data, sizeof(data));
+        } else {
+            RegDeleteValueW(approved, L"TrayWhite");
+        }
+        RegCloseKey(approved);
+    }
+    return true;
+}
+
+std::wstring CurrentUserName() {
+    wchar_t user[256]{};
+    DWORD userLength = ARRAYSIZE(user);
+    if (!GetUserNameW(user, &userLength)) return std::wstring();
+    wchar_t domain[256]{};
+    if (GetEnvironmentVariableW(L"USERDOMAIN", domain, ARRAYSIZE(domain)) && domain[0]) {
+        return std::wstring(domain) + L"\\" + user;
+    }
+    return user;
+}
+
+BSTR AllocBstr(const std::wstring& value) {
+    return SysAllocStringLen(value.c_str(), static_cast<UINT>(value.size()));
+}
+
+// The Run key is started by Explorer only after the desktop is up. A logon
+// scheduled task with zero delay is launched as soon as the user session
+// begins, so TrayWhite is already waiting when the taskbar appears. This
+// keeps the task in sync with the app's "start at logon" preference.
+bool SyncStartupTask(bool enabled) {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool shouldUninit = SUCCEEDED(init);
+    bool ok = false;
+    ITaskService* service = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+        IID_ITaskService, reinterpret_cast<void**>(&service));
+    if (SUCCEEDED(hr) && service) {
+        VARIANT none;
+        VariantInit(&none);
+        hr = service->Connect(none, none, none, none);
+        if (SUCCEEDED(hr)) {
+            BSTR rootPath = SysAllocString(L"\\");
+            ITaskFolder* folder = nullptr;
+            hr = service->GetFolder(rootPath, &folder);
+            SysFreeString(rootPath);
+            if (SUCCEEDED(hr) && folder) {
+                BSTR taskName = SysAllocString(kLogonTaskName);
+                if (!enabled) {
+                    hr = folder->DeleteTask(taskName, 0);
+                    if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) hr = S_OK;
+                    ok = SUCCEEDED(hr);
+                } else {
+                    ITaskDefinition* task = nullptr;
+                    hr = service->NewTask(0, &task);
+                    if (SUCCEEDED(hr) && task) {
+                        IRegistrationInfo* info = nullptr;
+                        if (SUCCEEDED(task->get_RegistrationInfo(&info)) && info) {
+                            BSTR author = SysAllocString(L"TrayWhite");
+                            info->put_Author(author);
+                            SysFreeString(author);
+                            BSTR description = SysAllocString(L"Start TrayWhite as soon as the user logs on");
+                            info->put_Description(description);
+                            SysFreeString(description);
+                            info->Release();
+                        }
+                        const std::wstring user = CurrentUserName();
+                        IPrincipal* principal = nullptr;
+                        if (SUCCEEDED(task->get_Principal(&principal)) && principal) {
+                            BSTR userBstr = AllocBstr(user);
+                            principal->put_UserId(userBstr);
+                            SysFreeString(userBstr);
+                            principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
+                            principal->put_RunLevel(TASK_RUNLEVEL_LUA);
+                            principal->Release();
+                        }
+                        ITaskSettings* settings = nullptr;
+                        if (SUCCEEDED(task->get_Settings(&settings)) && settings) {
+                            settings->put_Enabled(VARIANT_TRUE);
+                            settings->put_Hidden(VARIANT_FALSE);
+                            settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
+                            settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+                            settings->put_AllowHardTerminate(VARIANT_TRUE);
+                            settings->put_StartWhenAvailable(VARIANT_TRUE);
+                            BSTR noLimit = SysAllocString(L"PT0S");
+                            settings->put_ExecutionTimeLimit(noLimit);
+                            SysFreeString(noLimit);
+                            settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+                            settings->put_Priority(4);
+                            settings->Release();
+                        }
+                        ITriggerCollection* triggers = nullptr;
+                        if (SUCCEEDED(task->get_Triggers(&triggers)) && triggers) {
+                            ITrigger* trigger = nullptr;
+                            if (SUCCEEDED(triggers->Create(TASK_TRIGGER_LOGON, &trigger)) && trigger) {
+                                ILogonTrigger* logon = nullptr;
+                                if (SUCCEEDED(trigger->QueryInterface(IID_ILogonTrigger,
+                                        reinterpret_cast<void**>(&logon))) && logon) {
+                                    BSTR userBstr = AllocBstr(user);
+                                    logon->put_UserId(userBstr);
+                                    SysFreeString(userBstr);
+                                    BSTR noDelay = SysAllocString(L"PT0S");
+                                    logon->put_Delay(noDelay);
+                                    SysFreeString(noDelay);
+                                    logon->put_Enabled(VARIANT_TRUE);
+                                    logon->Release();
+                                }
+                                trigger->Release();
+                            }
+                            triggers->Release();
+                        }
+                        IActionCollection* actions = nullptr;
+                        if (SUCCEEDED(task->get_Actions(&actions)) && actions) {
+                            IAction* action = nullptr;
+                            if (SUCCEEDED(actions->Create(TASK_ACTION_EXEC, &action)) && action) {
+                                IExecAction* exec = nullptr;
+                                if (SUCCEEDED(action->QueryInterface(IID_IExecAction,
+                                        reinterpret_cast<void**>(&exec))) && exec) {
+                                    wchar_t exePath[MAX_PATH]{};
+                                    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                                    std::wstring exe(exePath);
+                                    const size_t separator = exe.find_last_of(L"\\/");
+                                    const std::wstring dir = separator == std::wstring::npos
+                                        ? std::wstring() : exe.substr(0, separator);
+                                    BSTR pathBstr = AllocBstr(exe);
+                                    exec->put_Path(pathBstr);
+                                    SysFreeString(pathBstr);
+                                    if (!dir.empty()) {
+                                        BSTR dirBstr = AllocBstr(dir);
+                                        exec->put_WorkingDirectory(dirBstr);
+                                        SysFreeString(dirBstr);
+                                    }
+                                    exec->Release();
+                                }
+                                action->Release();
+                            }
+                            actions->Release();
+                        }
+                        VARIANT empty;
+                        VariantInit(&empty);
+                        IRegisteredTask* registered = nullptr;
+                        hr = folder->RegisterTaskDefinition(taskName, task,
+                            TASK_CREATE_OR_UPDATE, empty, empty,
+                            TASK_LOGON_INTERACTIVE_TOKEN, empty, &registered);
+                        if (registered) registered->Release();
+                        ok = SUCCEEDED(hr);
+                        task->Release();
+                    }
+                }
+                SysFreeString(taskName);
+                folder->Release();
+            }
+        }
+        service->Release();
+    }
+    if (shouldUninit) CoUninitialize();
+    return ok;
 }
 
 bool IsStartupEnabled() {
@@ -167,7 +339,9 @@ bool WriteStartupPreference(bool enabled) {
 void ToggleStartup() {
     const bool enable = !IsStartupEnabled();
     if (SetStartup(enable) && WriteStartupPreference(enable)) {
-        Log(enable ? L"Startup enabled." : L"Startup disabled.");
+        const bool taskSynced = SyncStartupTask(enable);
+        Log(std::wstring(enable ? L"Startup enabled" : L"Startup disabled") +
+            (taskSynced ? L" (logon task synced)." : L" (logon task sync failed)."));
     }
 }
 
@@ -211,7 +385,7 @@ void ShowTrayIcon() {
     const bool wasHidden = g_trayIconHidden;
     g_trayIconHidden = false;
     WriteHiddenPreference(false);
-    AddTrayIcon();
+    if (!g_trayIconAdded) AddTrayIcon();
     if (wasHidden) Log(L"Tray icon shown.");
 }
 
@@ -448,11 +622,22 @@ bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
     DWORD_PTR result = 0;
     const BOOL sent = probeMessage && SendMessageTimeoutW(
         taskbar, probeMessage, static_cast<WPARAM>(colorMode), 0,
-        SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &result);
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &result);
     if (!sent) {
         std::wstringstream line;
         line << L"Taskbar command timed out, error=" << GetLastError() << L".";
         Log(line.str());
+    } else {
+        if (!g_explorerHooked) {
+            g_explorerHooked = true;
+            if (!g_firstAttachLogged) {
+                g_firstAttachLogged = true;
+                std::wstringstream line;
+                line << L"Explorer tint attached at "
+                     << (GetTickCount64() - g_launchTick) << L" ms.";
+                Log(line.str());
+            }
+        }
     }
     return sent != FALSE;
 }
@@ -495,6 +680,7 @@ void ReleaseExplorerHooks() {
         // away and crash. Explorer unmaps its own copy once no hook remains.
     }
     g_explorerHooks.clear();
+    g_explorerHooked = false;
 }
 
 // Single-colour version of the app mark (the "duality split" tile): a disc
@@ -745,23 +931,45 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetStartup(ReadStartupPreference());
         std::wstringstream startup;
         startup << L"Started. PID=" << GetCurrentProcessId()
+                << L" startup=" << (GetTickCount64() - g_launchTick) << L"ms"
                 << L" mode=" << ModeName(g_mode)
                 << (g_trayIconHidden ? L" trayHidden=1" : L"") << L".";
         Log(startup.str());
         return 0;
     }
     case WM_TIMER: {
+        const ULONGLONG timerTick = GetTickCount64();
         if (g_mode == Mode::Auto) {
             const double luminance = SampleTaskbarLuma();
             if (luminance >= 0.0) UpdateAutoContrastMode(luminance);
         }
         ApplyModeIfNeeded();
+        // At logon the logon task starts us before Explorer has finished
+        // building the taskbar. Probe quickly so tinting attaches as soon as
+        // the taskbar appears instead of waiting for the slow heartbeat.
+        if (!g_explorerHooked && timerTick - g_lastAttachAttempt >= 120) {
+            g_lastAttachAttempt = timerTick;
+            if (FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr) {
+                ApplyMode(EffectiveMode());
+                g_lastIconRefreshTick = timerTick;
+            }
+        }
         UpdateTrayIconForBackdrop();
         AdvanceAdaptiveTrayIcon();
         // Shell_NotifyIcon can fail transiently while Explorer is busy (for
         // example right after a forced restart); keep trying until it takes.
         if (!g_trayIconHidden && !g_trayIconAdded && AddTrayIcon()) {
             Log(L"Tray icon added.");
+        }
+        // Keep the zero-delay logon task in step with the startup preference,
+        // but only after the first frames so boot startup stays instant.
+        if (!g_startupSyncDone && timerTick - g_launchTick >= 4000) {
+            g_startupSyncDone = true;
+            const bool startupEnabled = ReadStartupPreference();
+            const bool synced = SyncStartupTask(startupEnabled);
+            Log(startupEnabled
+                ? (synced ? L"Logon task verified." : L"Logon task sync failed.")
+                : (synced ? L"Logon task removed." : L"Logon task removal failed."));
         }
         return 0;
     }
@@ -798,6 +1006,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    g_launchTick = GetTickCount64();
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\TrayWhite.SingleInstance.v1");
     if (!singleInstance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -818,6 +1027,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wc.hInstance = instance;
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    // Pick the right initial colour immediately when the taskbar already
+    // exists (normal warm start) so there is no first-frame colour flip.
+    const double initialLuma = SampleTaskbarLuma();
+    if (initialLuma >= 0.0) UpdateAutoContrastMode(initialLuma);
     const double initialWhite = g_autoContrastMode == Mode::Black ? 0.0 : 1.0;
     g_adaptiveTrayIcon = CreateAdaptiveTrayIcon(initialWhite);
     g_iconWhite = initialWhite;
