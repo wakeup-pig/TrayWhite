@@ -662,6 +662,7 @@ struct TintedIconState {
     bool zeroLogged = false;
     bool hotRefresh = false;
     bool everShown = false;
+    bool nativeWhiteLogged = false;
     double visualWhite = 0.0;
     bool fadeActive = false;
     FadeKind fadeKind = FadeKind::None;
@@ -1135,10 +1136,15 @@ winrt::fire_and_forget RenderTintedIconAsync(
             auto root = image.XamlRoot();
             if (root) scale = (std::max)(1.0, static_cast<double>(root.RasterizationScale()));
         } catch (...) {}
-        const int width = (std::min)(128, (std::max)(1,
-            static_cast<int>(std::lround(widthDip * scale))));
-        const int height = (std::min)(128, (std::max)(1,
-            static_cast<int>(std::lround(heightDip * scale))));
+        // Single-colour silhouettes are rendered at 4x and let XAML scale the
+        // bitmap back into the icon slot. Rendering them 1:1 at the rounded
+        // slot size resampled the glyph and made its strokes visibly bolder.
+        const bool silhouette = state->kind == TintKind::Silhouette;
+        const double resolution = silhouette ? 4.0 : 1.0;
+        const int width = (std::min)(256, (std::max)(1,
+            static_cast<int>(std::lround(widthDip * scale * resolution))));
+        const int height = (std::min)(256, (std::max)(1,
+            static_cast<int>(std::lround(heightDip * scale * resolution))));
 
         // Explorer updates the input-method glyph inside the same ImageSource
         // object, so a ready overlay is re-rendered on every white-mode tick.
@@ -1178,10 +1184,16 @@ winrt::fire_and_forget RenderTintedIconAsync(
         }
 
         size_t covered = 0;
+        size_t alphaSum = 0;
+        size_t redSum = 0;
         uint64_t hash = 1469598103934665603ULL ^ static_cast<uint64_t>(targetMode);
         for (size_t i = 0; i < requiredBytes; i += 4) {
             const BYTE alpha = sourcePixels[i + 3];
-            if (alpha) ++covered;
+            if (alpha) {
+                ++covered;
+                alphaSum += alpha;
+                redSum += sourcePixels[i + 2];
+            }
             if (state->kind == TintKind::LanguageBadge) {
                 for (size_t channel = 0; channel < 4; ++channel) {
                     hash ^= static_cast<uint64_t>(sourcePixels[i + channel]);
@@ -1207,6 +1219,38 @@ winrt::fire_and_forget RenderTintedIconAsync(
             co_return;
         }
         state->zeroLogged = false;
+
+        // In Windows dark mode Explorer already draws these single-colour
+        // icons white. Layering our own white silhouette over them only
+        // changes their weight, so leave the native rendering untouched.
+        const bool nativeWhite = silhouette && alphaSum > 0 &&
+            redSum * 10 >= alphaSum * 6;
+        if (nativeWhite && targetMode == 1) {
+            if (state->fadeActive) {
+                state->fadeActive = false;
+                state->fadeKind = FadeKind::None;
+                RemoveFadeOverlay(state);
+            }
+            RestoreIconOpacity(state);
+            if (auto overlay = state->overlay.get()) {
+                try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
+            }
+            state->whiteShown = false;
+            state->readyMode = 0;
+            state->everShown = false;
+            state->visualWhite = 0.0;
+            state->lastHash = hash;
+            state->lastWidth = pixelWidth;
+            state->lastHeight = pixelHeight;
+            state->lastCovered = static_cast<int>(covered);
+            if (!state->nativeWhiteLogged) {
+                state->nativeWhiteLogged = true;
+                Log(L"Tray icon kept native (already white): " +
+                    DescribeVisualAncestors(image, 3));
+            }
+            finish(true);
+            co_return;
+        }
 
         auto overlay = state->overlay.get();
         if (!overlay) { if (wasShown) image.Opacity(0.0); finish(false); co_return; }
@@ -1472,7 +1516,8 @@ bool IsImageAttachedToTree(const Image& image) {
 void SweepTintedIcons();
 void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                     bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat,
-                    bool inLanguageBadge, int mode, bool refreshExisting = true);
+                    bool inLanguageBadge, bool inVolumePop, int mode,
+                    bool refreshExisting = true);
 
 // Called on Explorer's UI thread by the lightweight refresh tick (active in
 // both colour modes). Re-renders the small set of tracked icons so in-place
@@ -1499,7 +1544,7 @@ void RefreshTintedIcons() {
         int changed = 0;
         ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
         SweepTintedIcons();
-        ScanTrayImages(tray, 0, false, false, false, false, false, mode, slowDue);
+        ScanTrayImages(tray, 0, false, false, false, false, false, false, mode, slowDue);
         return;
     }
 
@@ -1516,7 +1561,8 @@ void RefreshTintedIcons() {
 
 void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                     bool inInputGlyphContent, bool inEarTrumpet, bool inWeChat,
-                    bool inLanguageBadge, int mode, bool refreshExisting) {
+                    bool inLanguageBadge, bool inVolumePop, int mode,
+                    bool refreshExisting) {
     if (depth > 25) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
@@ -1525,6 +1571,7 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
         bool nextEarTrumpet = inEarTrumpet;
         bool nextWeChat = inWeChat;
         bool nextLanguageBadge = inLanguageBadge;
+        bool nextVolumePop = inVolumePop;
         if (framework) {
             const std::wstring frameworkName(framework.Name().c_str());
             if (frameworkName == L"TrayWhiteImageTintOverlay" ||
@@ -1552,6 +1599,10 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                     ContainsInsensitive(frameworkName, L"eartrumpet")) {
                     nextEarTrumpet = true;
                 }
+                if (ContainsInsensitive(accessibleName, L"volumepop") ||
+                    ContainsInsensitive(frameworkName, L"volumepop")) {
+                    nextVolumePop = true;
+                }
                 // WeChat-related icons stay original, except the 中/英 glyph
                 // that Windows exposes through the input-indicator slot.
                 if (!inputIndicatorName &&
@@ -1571,9 +1622,11 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                     if (refreshAllowed) {
                         UpdateTintedIcon(image, mode, false, TintKind::LanguageBadge);
                     }
-                } else if (!nextWeChat && (nextGlyphContent || nextEarTrumpet)) {
+                } else if (!nextWeChat &&
+                           (nextGlyphContent || nextEarTrumpet || nextVolumePop)) {
+                    const bool hot = nextGlyphContent || nextVolumePop;
                     if (refreshAllowed || nextGlyphContent) {
-                        UpdateTintedIcon(image, mode, nextGlyphContent);
+                        UpdateTintedIcon(image, mode, hot);
                     }
                 }
             }
@@ -1583,8 +1636,8 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
             auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
             if (child) {
                 ScanTrayImages(child, depth + 1, nextIndicator, nextGlyphContent,
-                               nextEarTrumpet, nextWeChat, nextLanguageBadge, mode,
-                               refreshExisting);
+                               nextEarTrumpet, nextWeChat, nextLanguageBadge,
+                               nextVolumePop, mode, refreshExisting);
             }
         }
     } catch (...) {}
@@ -1781,7 +1834,7 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
     if (mode != 0) {
-        ScanTrayImages(tray, 0, false, false, false, false, false, mode);
+        ScanTrayImages(tray, 0, false, false, false, false, false, false, mode);
         SweepTintedIcons();
     } else {
         g_textBrush = nullptr;
