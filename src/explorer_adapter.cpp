@@ -663,6 +663,7 @@ struct TintedIconState {
     bool hotRefresh = false;
     bool everShown = false;
     bool nativeWhiteLogged = false;
+    bool holdLogged = false;
     double visualWhite = 0.0;
     bool fadeActive = false;
     FadeKind fadeKind = FadeKind::None;
@@ -943,6 +944,12 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(
         state->originalOpacityValue = 1.0;
         try { image.ClearValue(UIElement::OpacityProperty()); } catch (...) {}
     }
+    {
+        std::wstringstream line;
+        line << L"Tray image base opacity=" << state->originalOpacityValue
+             << L" target=" << DescribeVisualAncestors(image, 3);
+        Log(line.str());
+    }
     const auto source = image.Source();
     state->trackedSource = source ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
     if (source) {
@@ -1183,6 +1190,13 @@ winrt::fire_and_forget RenderTintedIconAsync(
             // it displays the exact previous tinted glyph while the original
             // underneath is rendered, and is removed when this coroutine ends.
             holdGuard.hold = state->fadeOverlay;
+            if (!state->holdLogged) {
+                state->holdLogged = true;
+                std::wstringstream line;
+                line << L"Hold overlay opacity=" << oldOverlay.Opacity()
+                     << L" base=" << state->originalOpacityValue;
+                Log(line.str());
+            }
         }
         RestoreIconOpacity(state);
 
