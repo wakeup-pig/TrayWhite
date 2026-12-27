@@ -1112,6 +1112,24 @@ void OnAnimationTick() {
     } catch (...) {}
 }
 
+// During a hot refresh the original Image must be made renderable so
+// RenderTargetBitmap can read its glyph. That briefly exposes the dark
+// original through the antialiased edges of the white overlay. Keeping an
+// exact copy of the current tinted bitmap on top until the refresh finishes
+// makes that handoff invisible (no flicker on grey backgrounds).
+struct HoldOverlayGuard {
+    std::shared_ptr<TintedIconState> state;
+    winrt::weak_ref<Image> hold;
+    ~HoldOverlayGuard() {
+        try {
+            if (auto current = state->fadeOverlay.get()) {
+                const auto mine = hold.get();
+                if (mine && current == mine) RemoveFadeOverlay(state);
+            }
+        } catch (...) {}
+    }
+};
+
 winrt::fire_and_forget RenderTintedIconAsync(
     winrt::weak_ref<Image> weakImage, std::shared_ptr<TintedIconState> state,
     uint64_t generation, int targetMode) {
@@ -1157,6 +1175,15 @@ winrt::fire_and_forget RenderTintedIconAsync(
         // underneath (RenderAsync ignores an Opacity 0 source).
         const bool badgeSwitching = state->kind == TintKind::LanguageBadge && state->whiteShown &&
             state->everShown && state->readyMode != targetMode && oldOverlay && oldOverlay.Source();
+        HoldOverlayGuard holdGuard{ state, nullptr };
+        if (wasShown && !badgeSwitching && !state->fadeActive &&
+            oldOverlay && oldOverlay.Source() &&
+            StartBadgeCrossfade(state, oldOverlay.Source())) {
+            // Reuse the temporary fade sibling purely as an opaque hold:
+            // it displays the exact previous tinted glyph while the original
+            // underneath is rendered, and is removed when this coroutine ends.
+            holdGuard.hold = state->fadeOverlay;
+        }
         RestoreIconOpacity(state);
 
         RenderTargetBitmap rendered;
