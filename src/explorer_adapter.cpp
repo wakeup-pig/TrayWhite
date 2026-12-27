@@ -646,6 +646,8 @@ struct TintedIconState {
     winrt::weak_ref<Image> image;
     winrt::weak_ref<Image> overlay;
     winrt::weak_ref<Image> fadeOverlay;
+    winrt::weak_ref<Image> probe;
+    winrt::weak_ref<Panel> probeHost;
     winrt::weak_ref<Panel> host;
     winrt::Windows::Foundation::IInspectable originalOpacity{ nullptr };
     double originalOpacityValue = 1.0;
@@ -663,7 +665,6 @@ struct TintedIconState {
     bool hotRefresh = false;
     bool everShown = false;
     bool nativeWhiteLogged = false;
-    bool holdLogged = false;
     double visualWhite = 0.0;
     bool fadeActive = false;
     FadeKind fadeKind = FadeKind::None;
@@ -732,6 +733,21 @@ void RemoveFadeOverlay(const std::shared_ptr<TintedIconState>& state) {
 
 void DetachOverlay(const std::shared_ptr<TintedIconState>& state) {
     RemoveFadeOverlay(state);
+    if (auto probeHost = state->probeHost.get()) {
+        try {
+            if (auto parent = VisualTreeHelper::GetParent(probeHost).try_as<Panel>()) {
+                auto children = parent.Children();
+                for (uint32_t index = 0; index < children.Size(); ++index) {
+                    if (children.GetAt(index) == probeHost) {
+                        children.RemoveAt(index);
+                        break;
+                    }
+                }
+            }
+        } catch (...) {}
+        state->probeHost = nullptr;
+        state->probe = nullptr;
+    }
     auto overlay = state->overlay.get();
     if (!overlay) return;
     try {
@@ -944,12 +960,6 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(
         state->originalOpacityValue = 1.0;
         try { image.ClearValue(UIElement::OpacityProperty()); } catch (...) {}
     }
-    {
-        std::wstringstream line;
-        line << L"Tray image base opacity=" << state->originalOpacityValue
-             << L" target=" << DescribeVisualAncestors(image, 3);
-        Log(line.str());
-    }
     const auto source = image.Source();
     state->trackedSource = source ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
     if (source) {
@@ -968,6 +978,33 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(
     overlay.Visibility(Visibility::Collapsed);
     children.InsertAt(index + 1, overlay);
     state->overlay = winrt::make_weak(overlay);
+
+    // Off-screen probe clone: RenderTargetBitmap can read the glyph from this
+    // always-opaque copy without ever changing the live Image's opacity. Its
+    // host is named like a tint overlay so the tray scans skip this subtree.
+    try {
+        using winrt::Windows::UI::Xaml::Controls::Canvas;
+        using winrt::Windows::UI::Xaml::HorizontalAlignment;
+        using winrt::Windows::UI::Xaml::VerticalAlignment;
+        Canvas probeHost;
+        probeHost.Name(L"TrayWhiteImageTintOverlay");
+        probeHost.IsHitTestVisible(false);
+        probeHost.Width(64.0);
+        probeHost.Height(64.0);
+        probeHost.HorizontalAlignment(HorizontalAlignment::Left);
+        probeHost.VerticalAlignment(VerticalAlignment::Top);
+        probeHost.Margin(winrt::Windows::UI::Xaml::Thickness(-100000.0, -100000.0, 0.0, 0.0));
+        Image probe;
+        probe.Name(L"TrayWhiteImageTintFade");
+        ConfigureOverlayLike(probe, image);
+        probe.IsHitTestVisible(false);
+        probe.Opacity(1.0);
+        probe.Visibility(Visibility::Visible);
+        probeHost.Children().Append(probe);
+        children.InsertAt(index + 2, probeHost);
+        state->probeHost = winrt::make_weak(probeHost.try_as<Panel>());
+        state->probe = winrt::make_weak(probe);
+    } catch (...) {}
     Log(L"Tray image tint overlay created for: " + DescribeVisualAncestors(image, 7));
     return state;
 }
@@ -1119,24 +1156,6 @@ void OnAnimationTick() {
     } catch (...) {}
 }
 
-// During a hot refresh the original Image must be made renderable so
-// RenderTargetBitmap can read its glyph. That briefly exposes the dark
-// original through the antialiased edges of the white overlay. Keeping an
-// exact copy of the current tinted bitmap on top until the refresh finishes
-// makes that handoff invisible (no flicker on grey backgrounds).
-struct HoldOverlayGuard {
-    std::shared_ptr<TintedIconState> state;
-    winrt::weak_ref<Image> hold;
-    ~HoldOverlayGuard() {
-        try {
-            if (auto current = state->fadeOverlay.get()) {
-                const auto mine = hold.get();
-                if (mine && current == mine) RemoveFadeOverlay(state);
-            }
-        } catch (...) {}
-    }
-};
-
 winrt::fire_and_forget RenderTintedIconAsync(
     winrt::weak_ref<Image> weakImage, std::shared_ptr<TintedIconState> state,
     uint64_t generation, int targetMode) {
@@ -1182,26 +1201,17 @@ winrt::fire_and_forget RenderTintedIconAsync(
         // underneath (RenderAsync ignores an Opacity 0 source).
         const bool badgeSwitching = state->kind == TintKind::LanguageBadge && state->whiteShown &&
             state->everShown && state->readyMode != targetMode && oldOverlay && oldOverlay.Source();
-        HoldOverlayGuard holdGuard{ state, nullptr };
-        if (wasShown && !badgeSwitching && !state->fadeActive &&
-            oldOverlay && oldOverlay.Source() &&
-            StartBadgeCrossfade(state, oldOverlay.Source())) {
-            // Reuse the temporary fade sibling purely as an opaque hold:
-            // it displays the exact previous tinted glyph while the original
-            // underneath is rendered, and is removed when this coroutine ends.
-            holdGuard.hold = state->fadeOverlay;
-            if (!state->holdLogged) {
-                state->holdLogged = true;
-                std::wstringstream line;
-                line << L"Hold overlay opacity=" << oldOverlay.Opacity()
-                     << L" base=" << state->originalOpacityValue;
-                Log(line.str());
-            }
-        }
-        RestoreIconOpacity(state);
+
+        // Read the source glyph from an off-screen probe clone instead of
+        // unhiding the live Image. Restoring the live Image's opacity on every
+        // 250 ms refresh exposed its dark original through the white overlay's
+        // antialiased edges, which looked like a flicker on grey backgrounds.
+        auto probe = state->probe.get();
+        if (!probe) { finish(false); co_return; }
+        probe.Source(image.Source());
 
         RenderTargetBitmap rendered;
-        co_await rendered.RenderAsync(image, width, height);
+        co_await rendered.RenderAsync(probe, width, height);
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
 
         const int pixelWidth = static_cast<int>(rendered.PixelWidth());
