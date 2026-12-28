@@ -16,6 +16,7 @@
 #undef GetCurrentTime
 #endif
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
@@ -48,7 +49,40 @@ using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
 using winrt::Windows::UI::Xaml::Media::ImageSource;
 using winrt::Windows::UI::Xaml::Media::VisualTreeHelper;
 using winrt::Windows::UI::Xaml::Media::Imaging::RenderTargetBitmap;
+using winrt::Windows::UI::Xaml::Media::Imaging::SoftwareBitmapSource;
 using winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap;
+
+// Bilinear resize for premultiplied BGRA8 glyph buffers: lets us read a
+// SoftwareBitmapSource directly (fast) and still produce the same 4x
+// supersampled bitmap that RenderTargetBitmap produced for silhouettes.
+void UpscaleBgraBilinear(const BYTE* src, int sw, int sh,
+                         std::vector<BYTE>& dst, int dw, int dh) {
+    dst.assign(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 4, 0);
+    for (int y = 0; y < dh; ++y) {
+        const double sy = (static_cast<double>(y) + 0.5) * sh / dh - 0.5;
+        const int y0 = (std::max)(0, (std::min)(sh - 1, static_cast<int>(std::floor(sy))));
+        const int y1 = (std::min)(sh - 1, y0 + 1);
+        const double fy = (std::max)(0.0, (std::min)(1.0, sy - y0));
+        for (int x = 0; x < dw; ++x) {
+            const double sx = (static_cast<double>(x) + 0.5) * sw / dw - 0.5;
+            const int x0 = (std::max)(0, (std::min)(sw - 1, static_cast<int>(std::floor(sx))));
+            const int x1 = (std::min)(sw - 1, x0 + 1);
+            const double fx = (std::max)(0.0, (std::min)(1.0, sx - x0));
+            const BYTE* p00 = src + (static_cast<size_t>(y0) * sw + x0) * 4;
+            const BYTE* p10 = src + (static_cast<size_t>(y0) * sw + x1) * 4;
+            const BYTE* p01 = src + (static_cast<size_t>(y1) * sw + x0) * 4;
+            const BYTE* p11 = src + (static_cast<size_t>(y1) * sw + x1) * 4;
+            BYTE* out = dst.data() + (static_cast<size_t>(y) * dw + x) * 4;
+            for (int c = 0; c < 4; ++c) {
+                const double v = (1.0 - fx) * (1.0 - fy) * p00[c] +
+                                 fx * (1.0 - fy) * p10[c] +
+                                 (1.0 - fx) * fy * p01[c] +
+                                 fx * fy * p11[c];
+                out[c] = static_cast<BYTE>(std::lround(v));
+            }
+        }
+    }
+}
 
 namespace {
 constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand.v2";
@@ -1227,34 +1261,77 @@ winrt::fire_and_forget RenderTintedIconAsync(
             } catch (...) {}
         };
 
-        // Read the source glyph from an off-screen probe clone instead of
-        // unhiding the live Image. Restoring the live Image's opacity on every
-        // 250 ms refresh exposed its dark original through the white overlay's
-        // antialiased edges, which looked like a flicker on grey backgrounds.
-        auto probe = state->probe.get();
-        if (!probe) { finish(false); co_return; }
-        probe.Source(image.Source());
-
-        RenderTargetBitmap rendered;
-        co_await rendered.RenderAsync(probe, width, height);
-        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
-
-        const int pixelWidth = static_cast<int>(rendered.PixelWidth());
-        const int pixelHeight = static_cast<int>(rendered.PixelHeight());
-        if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
-            restoreOnFailure();
-            finish(false); co_return;
+        // Fast path for SoftwareBitmapSource glyphs (the IME 中/英/A and the
+        // disabled "×"): read the bitmap buffer directly instead of waiting
+        // ~150 ms for a full XAML composition render. That is what otherwise
+        // exposed the native dark "×" before our white overlay was ready.
+        winrt::Windows::Graphics::Imaging::SoftwareBitmap softwareBitmap{ nullptr };
+        winrt::Windows::Graphics::Imaging::SoftwareBitmapBuffer fastBuffer{ nullptr };
+        winrt::Windows::Storage::Streams::IBuffer sourceBuffer{ nullptr };
+        std::vector<BYTE> fastPixels;
+        const auto imageSource = image.Source();
+        int pixelWidth = 0;
+        int pixelHeight = 0;
+        BYTE* sourcePixels = nullptr;
+        bool usedFastPath = false;
+        if (auto sbs = imageSource.try_as<SoftwareBitmapSource>()) {
+            try {
+                auto raw = co_await sbs.GetBitmapAsync();
+                if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+                softwareBitmap = raw.Convert(
+                    winrt::Windows::Graphics::Imaging::BitmapPixelFormat::Bgra8,
+                    winrt::Windows::Graphics::Imaging::BitmapAlphaMode::Premultiplied);
+                const int sw = softwareBitmap.PixelWidth();
+                const int sh = softwareBitmap.PixelHeight();
+                if (sw > 0 && sh > 0 && sw <= 256 && sh <= 256) {
+                    fastBuffer = softwareBitmap.LockBuffer(
+                        winrt::Windows::Graphics::Imaging::BitmapBufferAccessMode::Read);
+                    sourceBuffer = fastBuffer.CreateReference();
+                    BYTE* rawPixels = nullptr;
+                    if (GetBufferBytes(sourceBuffer, &rawPixels)) {
+                        if (sw == width && sh == height) {
+                            sourcePixels = rawPixels;
+                            pixelWidth = sw;
+                            pixelHeight = sh;
+                        } else {
+                            UpscaleBgraBilinear(rawPixels, sw, sh, fastPixels, width, height);
+                            sourcePixels = fastPixels.data();
+                            pixelWidth = width;
+                            pixelHeight = height;
+                        }
+                        usedFastPath = true;
+                    }
+                }
+            } catch (...) { usedFastPath = false; }
         }
-        auto sourceBuffer = co_await rendered.GetPixelsAsync();
-        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+
+        // Fallback for other ImageSource types: read the source glyph from an
+        // off-screen probe clone instead of unhiding the live Image.
+        if (!usedFastPath) {
+            auto probe = state->probe.get();
+            if (!probe) { finish(false); co_return; }
+            probe.Source(imageSource);
+
+            RenderTargetBitmap rendered;
+            co_await rendered.RenderAsync(probe, width, height);
+            if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+
+            pixelWidth = static_cast<int>(rendered.PixelWidth());
+            pixelHeight = static_cast<int>(rendered.PixelHeight());
+            if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
+                restoreOnFailure();
+                finish(false); co_return;
+            }
+            sourceBuffer = co_await rendered.GetPixelsAsync();
+            if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+            if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
+                restoreOnFailure();
+                finish(false); co_return;
+            }
+        }
         const size_t requiredBytes = static_cast<size_t>(pixelWidth) *
                                      static_cast<size_t>(pixelHeight) * 4;
-        if (sourceBuffer.Length() < requiredBytes) {
-            restoreOnFailure();
-            finish(false); co_return;
-        }
-        BYTE* sourcePixels = nullptr;
-        if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
+        if (sourceBuffer.Length() < requiredBytes || !sourcePixels) {
             restoreOnFailure();
             finish(false); co_return;
         }
