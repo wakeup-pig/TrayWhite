@@ -32,6 +32,10 @@ constexpr UINT_PTR kTimer = 1001;
 constexpr WPARAM kWhiteRefreshFlag = 0x100;
 constexpr WPARAM kFastIconRefreshFlag = 0x200;
 constexpr wchar_t kLogonTaskName[] = L"TrayWhite";
+// Both the logon task and the Run key pass /startup. A duplicate automatic
+// launch must never undo the user's hidden-tray-icon preference, while an
+// explicit launch from the desktop/Start menu still brings the icon back.
+constexpr wchar_t kStartupArgument[] = L"/startup";
 // The sample timer runs every 16 ms (one display frame) so a background change
 // is noticed immediately and the own tray icon can fade at frame rate. The
 // Explorer side is only contacted when the decision changes or on this slow
@@ -126,7 +130,7 @@ bool SetStartup(bool enabled) {
             0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return false;
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
-    const std::wstring command = L"\"" + std::wstring(path) + L"\"";
+    const std::wstring command = L"\"" + std::wstring(path) + L"\" " + kStartupArgument;
     LONG rc = ERROR_SUCCESS;
     if (enabled) {
         rc = RegSetValueExW(key, L"TrayWhite", 0, REG_SZ,
@@ -272,6 +276,9 @@ bool SyncStartupTask(bool enabled) {
                                     BSTR pathBstr = AllocBstr(exe);
                                     exec->put_Path(pathBstr);
                                     SysFreeString(pathBstr);
+                                    BSTR argsBstr = AllocBstr(kStartupArgument);
+                                    exec->put_Arguments(argsBstr);
+                                    SysFreeString(argsBstr);
                                     if (!dir.empty()) {
                                         BSTR dirBstr = AllocBstr(dir);
                                         exec->put_WorkingDirectory(dirBstr);
@@ -1030,12 +1037,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     g_launchTick = GetTickCount64();
+    const bool startupLaunch = cmdLine && wcsstr(cmdLine, kStartupArgument) != nullptr;
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\TrayWhite.SingleInstance.v1");
     if (!singleInstance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // Launching the EXE again brings its tray icon back if it was hidden.
+        // An automatic second launch (logon task + Run key) must not reveal a
+        // hidden icon or clear its persisted preference. Only an explicit user
+        // launch brings the tray icon back.
+        if (startupLaunch) {
+            CloseHandle(singleInstance);
+            return 0;
+        }
         const UINT showMessage = RegisterWindowMessageW(kShowTrayIconMessageName);
         HWND existing = FindWindowW(kClass, nullptr);
         if (showMessage && existing) {
