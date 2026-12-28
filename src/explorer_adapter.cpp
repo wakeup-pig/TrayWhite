@@ -764,12 +764,16 @@ struct PropertyWatch {
     int64_t token = 0;
 };
 std::vector<PropertyWatch> g_propertyWatches;
+extern bool g_inputIndicatorViewsReady;
 void SyncInputIndicatorNow(int mode);
 void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh,
                       TintKind kind);
 
-void OnInputIndicatorPropertyChanged(const DependencyObject&, const DependencyProperty&) {
+void OnInputIndicatorPropertyChanged(const DependencyObject&, const DependencyProperty& property) {
     if (g_nativeTrayMode == 1 || g_nativeTrayMode == 2) {
+        if (property == winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty()) {
+            g_inputIndicatorViewsReady = false;
+        }
         SyncInputIndicatorNow(g_nativeTrayMode);
     }
 }
@@ -1800,6 +1804,7 @@ void CollectInputIndicatorViews(const UIElement& element, int depth) {
 
 void SyncInputIndicatorSubtree(const UIElement& element, int mode,
                                bool inIndicator, bool inLanguageBadge, int depth);
+void WatchTrayIconViewNames(const UIElement& element, int depth);
 
 // Lightweight per-frame check for newly created / swapped input-indicator glyphs
 // (notably the disabled "×" icon Explorer creates when Quick Settings opens).
@@ -1812,6 +1817,7 @@ void RefreshInputIndicatorIcons() {
     if (!tray) return;
     if (!g_inputIndicatorViewsReady) {
         g_inputIndicatorViews.clear();
+        WatchTrayIconViewNames(tray, 0);
         CollectInputIndicatorViews(tray, 0);
         g_inputIndicatorViewsReady = true;
     }
@@ -1992,6 +1998,27 @@ void SyncInputIndicatorSubtree(const UIElement& element, int mode,
     } catch (...) {}
 }
 
+// Explorer can create a new IconView for the "disabled input method" glyph
+// with its automation name initially empty, then set the name slightly later.
+// Watching Name on every tray IconView lets us catch that exact moment before
+// the glyph is composed and invalidate the cached indicator views.
+void WatchTrayIconViewNames(const UIElement& element, int depth) {
+    if (depth > 25) return;
+    try {
+        if (auto framework = element.try_as<FrameworkElement>()) {
+            if (winrt::get_class_name(framework) == L"SystemTray.IconView") {
+                WatchInputIndicatorProperty(framework,
+                    winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty());
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) WatchTrayIconViewNames(child, depth + 1);
+        }
+    } catch (...) {}
+}
+
 // Called synchronously from dependency-property change callbacks (before
 // Explorer renders the new IME glyph) and from the fast refresh tick.
 void SyncInputIndicatorNow(int mode) {
@@ -2003,6 +2030,7 @@ void SyncInputIndicatorNow(int mode) {
     } guard{ g_syncingInputIndicator };
     auto tray = g_trayRoot.get();
     if (!tray) return;
+    WatchTrayIconViewNames(tray, 0);
     SyncInputIndicatorSubtree(tray, mode, false, false, 0);
 }
 
