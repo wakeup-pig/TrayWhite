@@ -119,10 +119,6 @@ double EaseOutCubic(double t) {
 struct SavedForeground {
     winrt::weak_ref<TextBlock> element;
     Brush original{ nullptr };
-    winrt::Windows::UI::Xaml::Media::FontFamily originalFont{ nullptr };
-    std::wstring originalText;
-    bool textReplaced = false;
-    bool fontReplaced = false;
 };
 std::vector<SavedForeground> g_savedForegrounds;
 SolidColorBrush g_textBrush{ nullptr };
@@ -141,15 +137,13 @@ void UpdateTextBrushColor() {
 bool HasSavedForeground(const TextBlock& element);
 
 void ApplySavedTextForeground(const TextBlock& text, int mode) {
-    // Windows 11 draws the "IME disabled" indicator shown while a flyout is
-    // open as a U+EB90 disc with a transparent X cut-out. On a dark taskbar the
-    // cut-out exposes the dark underlay, so the X looks black even when the
-    // disc is white. Replace that one glyph with a plain multiplication sign
-    // (which has no cut-out) so it renders as a clean white X in dark mode and
-    // a clean black X in light mode, with no black intermediate frame.
-    const std::wstring currentText(text.Text().c_str());
-    const bool disabledImeGlyph = currentText == L"\uEB90";
-
+    // The "IME disabled" indicator shown while a flyout is open is a U+EB90
+    // filled disc with a transparent X cut-out. Keep the native glyph and its
+    // font intact, and only drive its foreground colour synchronously:
+    //   - dark taskbar  -> white disc, dark X showing through the cut-out
+    //   - light taskbar -> black disc, light X showing through the cut-out
+    // Setting the brush before Explorer renders that TextBlock also removes
+    // the black first frame when the flyout opens or closes.
     if (mode == 0) {
         for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
             auto saved = it->element.get();
@@ -158,8 +152,6 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
                 continue;
             }
             if (winrt::get_abi(saved) == winrt::get_abi(text)) {
-                if (it->textReplaced) saved.Text(it->originalText);
-                if (it->fontReplaced) saved.FontFamily(it->originalFont);
                 saved.Foreground(it->original);
                 it = g_savedForegrounds.erase(it);
             } else {
@@ -170,26 +162,7 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
     }
 
     if (!HasSavedForeground(text)) {
-        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground(),
-                                       nullptr, currentText, false, false });
-    }
-    for (auto& saved : g_savedForegrounds) {
-        auto savedElement = saved.element.get();
-        if (!savedElement) continue;
-        if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
-            if (disabledImeGlyph && !saved.textReplaced) {
-                // The icon font (Segoe Fluent Icons) has no U+00D7, so the
-                // plain multiplication sign would render as a tofu box.
-                // Switch just this one glyph to Segoe UI for a clean white ×.
-                saved.originalText = currentText;
-                saved.originalFont = text.FontFamily();
-                saved.fontReplaced = true;
-                saved.textReplaced = true;
-                text.FontFamily(winrt::Windows::UI::Xaml::Media::FontFamily(L"Segoe UI"));
-                text.Text(L"\u00D7");
-            }
-            break;
-        }
+        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
     }
     if (!g_textBrush) {
         g_textBrush = SolidColorBrush(winrt::Windows::UI::Color{ 255, 255, 255, 255 });
@@ -1984,6 +1957,11 @@ void SyncInputIndicatorSubtree(const UIElement& element, int mode,
                 // or Opacity back on, not only by replacing Content/Source.
                 WatchInputIndicatorProperty(element, UIElement::VisibilityProperty());
                 if (auto text = framework.try_as<TextBlock>()) {
+                    // Explorer writes the U+EB90 glyph and its theme brush
+                    // directly onto this TextBlock when a flyout opens; watch
+                    // both so our contrast brush is applied before the frame.
+                    WatchInputIndicatorProperty(text, TextBlock::TextProperty());
+                    WatchInputIndicatorProperty(text, TextBlock::ForegroundProperty());
                     ApplySavedTextForeground(text, mode);
                 } else if (auto image = framework.try_as<Image>()) {
                     WatchInputIndicatorProperty(image, Image::SourceProperty());
@@ -2258,12 +2236,6 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
         // destructors release them from DllMain while the DLL is unloaded.
         for (auto& saved : g_savedForegrounds) {
             if (auto element = saved.element.get()) {
-                if (saved.textReplaced) {
-                    try { element.Text(saved.originalText); } catch (...) {}
-                }
-                if (saved.fontReplaced) {
-                    try { element.FontFamily(saved.originalFont); } catch (...) {}
-                }
                 try { element.Foreground(saved.original); } catch (...) {}
             }
         }
