@@ -1942,6 +1942,9 @@ void SweepTintedIcons() {
 }
 
 bool g_syncingInputIndicator = false;
+bool g_iconViewNamesWatched = false;
+winrt::event_token g_renderingToken{};
+bool g_renderingSubscribed = false;
 
 void SyncInputIndicatorSubtree(const UIElement& element, int mode,
                                bool inIndicator, bool inLanguageBadge, int depth) {
@@ -2030,8 +2033,36 @@ void SyncInputIndicatorNow(int mode) {
     } guard{ g_syncingInputIndicator };
     auto tray = g_trayRoot.get();
     if (!tray) return;
-    WatchTrayIconViewNames(tray, 0);
+    if (!g_iconViewNamesWatched) {
+        WatchTrayIconViewNames(tray, 0);
+        g_iconViewNamesWatched = true;
+    }
     SyncInputIndicatorSubtree(tray, mode, false, false, 0);
+}
+
+// Explorer's XAML composition callback fires immediately before each frame is
+// drawn. Running the small input-indicator sync there guarantees a newly
+// created native dark glyph can never reach the screen, even when Explorer
+// sets its Text/Source after our property watches were registered.
+void EnsureCompositionGuard() {
+    if (g_renderingSubscribed) return;
+    try {
+        g_renderingToken = winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(
+            [](const auto&, const auto&) {
+                if (g_nativeTrayMode == 1 || g_nativeTrayMode == 2) {
+                    SyncInputIndicatorNow(g_nativeTrayMode);
+                }
+            });
+        g_renderingSubscribed = true;
+    } catch (...) {}
+}
+
+void StopCompositionGuard() {
+    if (!g_renderingSubscribed) return;
+    try {
+        winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(g_renderingToken);
+    } catch (...) {}
+    g_renderingSubscribed = false;
 }
 
 bool IsTrackedOverlay(const UIElement& element) {
@@ -2120,15 +2151,21 @@ UIElement FindSystemTrayFrame(const UIElement& element, int depth) {
     return nullptr;
 }
 
+void EnsureCompositionGuard();
+void StopCompositionGuard();
+
 void ApplyNativeTrayElements(const UIElement& root, int mode) {
     const double now = NowMs();
     if (mode == 0) {
+        StopCompositionGuard();
+        g_iconViewNamesWatched = false;
         StopAnimTimer();
         g_textFadeActive = false;
         g_textVisual = 0.0;
         g_lastVisualMode = 0;
         RestoreAllTintedIcons();
     } else {
+        EnsureCompositionGuard();
         const double target = mode == 1 ? 1.0 : 0.0;
         if (g_lastVisualMode != mode) {
             if (g_lastVisualMode == 0) {
