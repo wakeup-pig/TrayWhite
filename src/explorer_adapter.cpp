@@ -171,7 +171,7 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
 
     if (!HasSavedForeground(text)) {
         g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground(),
-                                       currentText, false });
+                                       nullptr, currentText, false, false });
     }
     for (auto& saved : g_savedForegrounds) {
         auto savedElement = saved.element.get();
