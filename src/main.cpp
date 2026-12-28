@@ -48,8 +48,9 @@ constexpr ULONGLONG kRefreshIntervalMs = 3000;
 // and rebuilt text elements are picked up promptly in both colour modes.
 constexpr ULONGLONG kIconRefreshMs = 250;
 // The disabled input-indicator "×" icon is recreated by Explorer when a
-// flyout opens; catch it within ~40 ms so the native dark glyph never flashes.
-constexpr ULONGLONG kFastIconRefreshMs = 40;
+// flyout opens; catch it on the very next frame so the native dark glyph
+// never flashes before our white overlay is shown.
+constexpr ULONGLONG kFastIconRefreshMs = 16;
 // Colour transitions (white ↔ black) are fast-out and settle softly: most of
 // the change happens in the first ~60 ms, the rest eases to rest by 200 ms.
 constexpr double kColorFadeMs = 200.0;
