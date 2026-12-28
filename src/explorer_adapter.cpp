@@ -55,6 +55,9 @@ constexpr wchar_t kProbeMessageName[] = L"TrayWhite.ExplorerAdapter.ColorCommand
 // High bit in the color-command wParam: light refresh of already-tinted icons
 // only (no XAML tree scan); keeps in-place glyph changes responsive.
 constexpr WPARAM kRefreshIconsFlag = 0x100;
+// Fast path: only detect newly created / swapped input-indicator glyphs so
+// Explorer's native dark disabled "×" never flashes before our white overlay.
+constexpr WPARAM kFastIconRefreshFlag = 0x200;
 constexpr wchar_t kLogFolderName[] = L"TrayWhite";
 constexpr wchar_t kLogFileName[] = L"traywhite.log";
 
@@ -1028,12 +1031,26 @@ void ApplySilhouetteFrame(const std::shared_ptr<TintedIconState>& state, double 
         if (overlay) {
             try { overlay.Visibility(Visibility::Collapsed); } catch (...) {}
         }
-        RestoreIconOpacity(state);
+        if (w > 0.0005 && state->hotRefresh && g_nativeTrayMode == 1) {
+            // Keep the native dark glyph hidden in white mode until the
+            // refreshed overlay is ready (flyout close / mode switch).
+            try { image.Opacity(0.0); } catch (...) {}
+        } else {
+            RestoreIconOpacity(state);
+        }
     }
 }
 
 void StartSilhouetteFade(const std::shared_ptr<TintedIconState>& state, double to) {
     const double target = Clamp01(to);
+    if (state->hotRefresh) {
+        // Input-indicator glyphs switch immediately: a slow crossfade from
+        // the native dark glyph would show a black "×" on grey backgrounds.
+        ApplySilhouetteFrame(state, target);
+        state->whiteShown = target >= 0.5;
+        state->readyMode = target >= 0.5 ? 1 : 0;
+        return;
+    }
     state->fadeKind = FadeKind::Silhouette;
     state->fadeFrom = state->visualWhite;
     state->fadeTo = target;
@@ -1201,6 +1218,14 @@ winrt::fire_and_forget RenderTintedIconAsync(
         // underneath (RenderAsync ignores an Opacity 0 source).
         const bool badgeSwitching = state->kind == TintKind::LanguageBadge && state->whiteShown &&
             state->everShown && state->readyMode != targetMode && oldOverlay && oldOverlay.Source();
+        // A freshly detected input-indicator glyph is hidden while its white
+        // bitmap renders; restore the original only if no overlay was shown.
+        auto restoreOnFailure = [&]() {
+            try {
+                if (wasShown) image.Opacity(0.0);
+                else if (!state->everShown) RestoreIconOpacity(state);
+            } catch (...) {}
+        };
 
         // Read the source glyph from an off-screen probe clone instead of
         // unhiding the live Image. Restoring the live Image's opacity on every
@@ -1217,7 +1242,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
         const int pixelWidth = static_cast<int>(rendered.PixelWidth());
         const int pixelHeight = static_cast<int>(rendered.PixelHeight());
         if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
-            if (wasShown) image.Opacity(0.0);
+            restoreOnFailure();
             finish(false); co_return;
         }
         auto sourceBuffer = co_await rendered.GetPixelsAsync();
@@ -1225,12 +1250,12 @@ winrt::fire_and_forget RenderTintedIconAsync(
         const size_t requiredBytes = static_cast<size_t>(pixelWidth) *
                                      static_cast<size_t>(pixelHeight) * 4;
         if (sourceBuffer.Length() < requiredBytes) {
-            if (wasShown) image.Opacity(0.0);
+            restoreOnFailure();
             finish(false); co_return;
         }
         BYTE* sourcePixels = nullptr;
         if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
-            if (wasShown) image.Opacity(0.0);
+            restoreOnFailure();
             finish(false); co_return;
         }
 
@@ -1258,7 +1283,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
         if (covered == 0) {
             // The icon bitmap was not ready when rendered; keep the current
             // visuals and try again on the next refresh.
-            if (wasShown) image.Opacity(0.0);
+            restoreOnFailure();
             if (!state->zeroLogged) {
                 state->zeroLogged = true;
                 std::wstringstream line;
@@ -1304,7 +1329,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
         }
 
         auto overlay = state->overlay.get();
-        if (!overlay) { if (wasShown) image.Opacity(0.0); finish(false); co_return; }
+        if (!overlay) { restoreOnFailure(); finish(false); co_return; }
 
         if (wasShown && hash == state->lastHash &&
             pixelWidth == state->lastWidth && pixelHeight == state->lastHeight) {
@@ -1325,7 +1350,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
         auto targetBuffer = tinted.PixelBuffer();
         BYTE* targetPixels = nullptr;
         if (!GetBufferBytes(targetBuffer, &targetPixels)) {
-            if (wasShown) image.Opacity(0.0);
+            restoreOnFailure();
             finish(false); co_return;
         }
         // Premultiplied BGRA. Two recolouring styles:
@@ -1487,6 +1512,13 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
     } else if (hotRefresh) {
         state->hotRefresh = true;
     }
+    if (mode == 1 && kind == TintKind::Silhouette &&
+        !state->everShown && !state->fadeActive &&
+        state->originalOpacityValue > 0.01) {
+        // Hide the native dark glyph as soon as it appears (flyout open or
+        // close), before the async white silhouette is ready: no black frame.
+        try { image.Opacity(0.0); } catch (...) {}
+    }
 
     const auto source = image.Source();
     const uintptr_t sourceIdentity = source
@@ -1608,6 +1640,101 @@ void RefreshTintedIcons() {
         if (!image || !IsImageAttachedToTree(image)) continue;
         UpdateTintedIcon(image, mode, state->hotRefresh, state->kind);
     }
+}
+
+std::vector<winrt::weak_ref<FrameworkElement>> g_inputIndicatorViews;
+bool g_inputIndicatorViewsReady = false;
+
+void CollectInputIndicatorViews(const UIElement& element, int depth) {
+    if (depth > 25) return;
+    try {
+        if (auto framework = element.try_as<FrameworkElement>()) {
+            const std::wstring classText(winrt::get_class_name(framework).c_str());
+            if (classText == L"SystemTray.IconView") {
+                std::wstring accessibleName;
+                try {
+                    accessibleName = winrt::Windows::UI::Xaml::Automation::
+                        AutomationProperties::GetName(framework).c_str();
+                } catch (...) {}
+                if (accessibleName.find(L"任务栏输入指示") != std::wstring::npos) {
+                    g_inputIndicatorViews.push_back(winrt::make_weak(framework));
+                }
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) CollectInputIndicatorViews(child, depth + 1);
+        }
+    } catch (...) {}
+}
+
+void RefreshInputIndicatorImagesIn(const UIElement& element, int mode, int depth) {
+    if (depth > 8) return;
+    try {
+        if (auto framework = element.try_as<FrameworkElement>()) {
+            const std::wstring name(framework.Name().c_str());
+            if (name != L"TrayWhiteImageTintOverlay" && name != L"TrayWhiteImageTintFade") {
+                if (auto image = framework.try_as<Image>()) {
+                    const auto source = image.Source();
+                    const uintptr_t identity = source
+                        ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
+                    TintKind kind = TintKind::Silhouette;
+                    try {
+                        auto parent = VisualTreeHelper::GetParent(image);
+                        for (int up = 0; parent && up < 4; ++up) {
+                            if (auto parentFramework = parent.try_as<FrameworkElement>()) {
+                                if (winrt::get_class_name(parentFramework) ==
+                                    L"SystemTray.LanguageImageIconContent") {
+                                    kind = TintKind::LanguageBadge;
+                                    break;
+                                }
+                            }
+                            parent = VisualTreeHelper::GetParent(parent);
+                        }
+                    } catch (...) {}
+                    auto state = FindTintedIcon(image);
+                    if (!state || state->trackedSource != identity) {
+                        UpdateTintedIcon(image, mode, true, kind);
+                    }
+                }
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) RefreshInputIndicatorImagesIn(child, mode, depth + 1);
+        }
+    } catch (...) {}
+}
+
+// Lightweight 40 ms check for newly created / swapped input-indicator glyphs
+// (notably the disabled "×" icon Explorer creates when Quick Settings opens).
+// Only the two small input-indicator IconView subtrees are visited, so idle
+// cost stays negligible.
+void RefreshInputIndicatorIcons() {
+    if (g_nativeTrayMode != 1) return;
+    auto tray = g_trayRoot.get();
+    if (!tray) return;
+    if (!g_inputIndicatorViewsReady) {
+        g_inputIndicatorViews.clear();
+        CollectInputIndicatorViews(tray, 0);
+        g_inputIndicatorViewsReady = true;
+    }
+    bool cacheValid = false;
+    for (auto it = g_inputIndicatorViews.begin(); it != g_inputIndicatorViews.end();) {
+        auto view = it->get();
+        bool attached = false;
+        try { attached = view && VisualTreeHelper::GetParent(view) != nullptr; } catch (...) {}
+        if (attached) {
+            RefreshInputIndicatorImagesIn(view, 1, 0);
+            cacheValid = true;
+            ++it;
+        } else {
+            it = g_inputIndicatorViews.erase(it);
+        }
+    }
+    if (!cacheValid) g_inputIndicatorViewsReady = false;
 }
 
 void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
@@ -1880,6 +2007,8 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
         g_trayRoot = winrt::make_weak(tray);
     } else {
         g_trayRoot = winrt::weak_ref<UIElement>{};
+        g_inputIndicatorViews.clear();
+        g_inputIndicatorViewsReady = false;
     }
     RemoveUntrackedOverlays(tray);
     int changed = 0;
@@ -2019,7 +2148,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
             GetWindowThreadProcessId(call->hwnd, &processId);
             if (processId == GetCurrentProcessId()) {
                 const WPARAM messageParam = call->wParam;
-                if (messageParam & kRefreshIconsFlag) {
+                if (messageParam & kFastIconRefreshFlag) {
+                    RefreshInputIndicatorIcons();
+                } else if (messageParam & kRefreshIconsFlag) {
                     RefreshTintedIcons();
                 } else {
                     wchar_t className[128]{};

@@ -30,6 +30,7 @@ constexpr int kAppIconResource = 101;
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kTimer = 1001;
 constexpr WPARAM kWhiteRefreshFlag = 0x100;
+constexpr WPARAM kFastIconRefreshFlag = 0x200;
 constexpr wchar_t kLogonTaskName[] = L"TrayWhite";
 // The sample timer runs every 16 ms (one display frame) so a background change
 // is noticed immediately and the own tray icon can fade at frame rate. The
@@ -42,6 +43,9 @@ constexpr ULONGLONG kRefreshIntervalMs = 3000;
 // second so in-place glyph changes (input method 中/英/A, disabled × icon)
 // and rebuilt text elements are picked up promptly in both colour modes.
 constexpr ULONGLONG kIconRefreshMs = 250;
+// The disabled input-indicator "×" icon is recreated by Explorer when a
+// flyout opens; catch it within ~40 ms so the native dark glyph never flashes.
+constexpr ULONGLONG kFastIconRefreshMs = 40;
 // Colour transitions (white ↔ black) are fast-out and settle softly: most of
 // the change happens in the first ~60 ms, the rest eases to rest by 200 ms.
 constexpr double kColorFadeMs = 200.0;
@@ -53,6 +57,7 @@ bool g_autoInitialized = false;
 Mode g_lastAppliedMode = Mode::Auto;
 ULONGLONG g_lastApplyTick = 0;
 ULONGLONG g_lastIconRefreshTick = 0;
+ULONGLONG g_lastFastIconRefreshTick = 0;
 HWND g_hwnd = nullptr;
 UINT g_taskbarCreatedMessage = 0;
 UINT g_showTrayIconMessage = 0;
@@ -667,6 +672,22 @@ void SendExplorerIconRefresh() {
     }
 }
 
+void SendExplorerFastIconRefresh() {
+    if (g_explorerHooks.empty()) return;
+    const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ColorCommand.v2");
+    if (!probeMessage) return;
+    auto ping = [&](HWND taskbar) {
+        if (!taskbar) return;
+        SendMessageTimeoutW(taskbar, probeMessage, kFastIconRefreshFlag, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, nullptr);
+    };
+    ping(FindWindowW(L"Shell_TrayWnd", nullptr));
+    HWND after = nullptr;
+    while ((after = FindWindowExW(nullptr, after, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        ping(after);
+    }
+}
+
 Mode EffectiveMode() {
     return g_mode == Mode::Auto ? g_autoContrastMode : g_mode;
 }
@@ -851,6 +872,10 @@ void ApplyModeIfNeeded() {
     if (now - g_lastIconRefreshTick >= kIconRefreshMs) {
         g_lastIconRefreshTick = now;
         SendExplorerIconRefresh();
+    }
+    if (effective == Mode::White && now - g_lastFastIconRefreshTick >= kFastIconRefreshMs) {
+        g_lastFastIconRefreshTick = now;
+        SendExplorerFastIconRefresh();
     }
 }
 
