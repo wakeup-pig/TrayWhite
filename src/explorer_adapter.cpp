@@ -119,8 +119,10 @@ double EaseOutCubic(double t) {
 struct SavedForeground {
     winrt::weak_ref<TextBlock> element;
     Brush original{ nullptr };
+    winrt::Windows::UI::Xaml::Media::FontFamily originalFont{ nullptr };
     std::wstring originalText;
     bool textReplaced = false;
+    bool fontReplaced = false;
 };
 std::vector<SavedForeground> g_savedForegrounds;
 SolidColorBrush g_textBrush{ nullptr };
@@ -156,8 +158,9 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
                 continue;
             }
             if (winrt::get_abi(saved) == winrt::get_abi(text)) {
-                saved.Foreground(it->original);
                 if (it->textReplaced) saved.Text(it->originalText);
+                if (it->fontReplaced) saved.FontFamily(it->originalFont);
+                saved.Foreground(it->original);
                 it = g_savedForegrounds.erase(it);
             } else {
                 ++it;
@@ -175,8 +178,14 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
         if (!savedElement) continue;
         if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
             if (disabledImeGlyph && !saved.textReplaced) {
+                // The icon font (Segoe Fluent Icons) has no U+00D7, so the
+                // plain multiplication sign would render as a tofu box.
+                // Switch just this one glyph to Segoe UI for a clean white ×.
                 saved.originalText = currentText;
+                saved.originalFont = text.FontFamily();
+                saved.fontReplaced = true;
                 saved.textReplaced = true;
+                text.FontFamily(winrt::Windows::UI::Xaml::Media::FontFamily(L"Segoe UI"));
                 text.Text(L"\u00D7");
             }
             break;
@@ -1626,7 +1635,6 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
         state->hotRefresh = true;
     }
     if (mode == 1 && kind == TintKind::Silhouette &&
-        !state->everShown && !state->fadeActive &&
         state->originalOpacityValue > 0.01) {
         // Hide the native dark glyph as soon as it appears (flyout open or
         // close), before the async white silhouette is ready: no black frame.
@@ -1927,6 +1935,8 @@ void SweepTintedIcons() {
     }
 }
 
+bool g_syncingInputIndicator = false;
+
 void SyncInputIndicatorSubtree(const UIElement& element, int mode,
                                bool inIndicator, bool inLanguageBadge, int depth) {
     if (depth > 25) return;
@@ -1961,10 +1971,14 @@ void SyncInputIndicatorSubtree(const UIElement& element, int mode,
                 }
             }
             if (nextIndicator) {
+                // Explorer can reveal a native dark glyph by turning Visibility
+                // or Opacity back on, not only by replacing Content/Source.
+                WatchInputIndicatorProperty(element, UIElement::VisibilityProperty());
                 if (auto text = framework.try_as<TextBlock>()) {
                     ApplySavedTextForeground(text, mode);
                 } else if (auto image = framework.try_as<Image>()) {
                     WatchInputIndicatorProperty(image, Image::SourceProperty());
+                    WatchInputIndicatorProperty(image, UIElement::OpacityProperty());
                     UpdateTintedIcon(image, mode, true,
                         nextBadge ? TintKind::LanguageBadge : TintKind::Silhouette);
                 }
@@ -1981,6 +1995,12 @@ void SyncInputIndicatorSubtree(const UIElement& element, int mode,
 // Called synchronously from dependency-property change callbacks (before
 // Explorer renders the new IME glyph) and from the fast refresh tick.
 void SyncInputIndicatorNow(int mode) {
+    if (g_syncingInputIndicator) return;
+    g_syncingInputIndicator = true;
+    struct SyncGuard {
+        bool& flag;
+        ~SyncGuard() { flag = false; }
+    } guard{ g_syncingInputIndicator };
     auto tray = g_trayRoot.get();
     if (!tray) return;
     SyncInputIndicatorSubtree(tray, mode, false, false, 0);
@@ -2173,10 +2193,13 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
         // destructors release them from DllMain while the DLL is unloaded.
         for (auto& saved : g_savedForegrounds) {
             if (auto element = saved.element.get()) {
-                try { element.Foreground(saved.original); } catch (...) {}
                 if (saved.textReplaced) {
                     try { element.Text(saved.originalText); } catch (...) {}
                 }
+                if (saved.fontReplaced) {
+                    try { element.FontFamily(saved.originalFont); } catch (...) {}
+                }
+                try { element.Foreground(saved.original); } catch (...) {}
             }
         }
         g_savedForegrounds.clear();
