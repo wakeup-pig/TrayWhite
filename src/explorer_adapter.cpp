@@ -2340,6 +2340,31 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerHook(
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
+// Runs after Explorer's taskbar window procedure has mutated XAML, before the
+// frame is composed. Property watches alone can miss a brand-new glyph whose
+// callbacks are registered after the property was set; this post-message pass
+// closes that one-frame gap for the input-indicator glyphs.
+extern "C" __declspec(dllexport) LRESULT CALLBACK TrayWhiteExplorerRetHook(
+    int code, WPARAM wParam, LPARAM lParam) {
+    if (code >= 0 && lParam && (g_nativeTrayMode == 1 || g_nativeTrayMode == 2)) {
+        const auto* call = reinterpret_cast<const CWPRETSTRUCT*>(lParam);
+        if (call->hwnd) {
+            wchar_t className[128]{};
+            GetClassNameW(call->hwnd, className, ARRAYSIZE(className));
+            if (wcscmp(className, L"Shell_TrayWnd") == 0 ||
+                wcscmp(className, L"Shell_SecondaryTrayWnd") == 0) {
+                static double lastRetSync = 0.0;
+                const double now = NowMs();
+                if (now - lastRetSync >= 4.0) {
+                    lastRetSync = now;
+                    RefreshInputIndicatorIcons();
+                }
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);

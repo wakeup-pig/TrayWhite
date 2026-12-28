@@ -83,7 +83,12 @@ ULONGLONG g_lastAttachAttempt = 0;
 bool g_startupSyncDone = false;
 bool g_firstAttachLogged = false;
 
-struct ExplorerHookState { DWORD threadId = 0; HHOOK hook = nullptr; HMODULE module = nullptr; };
+struct ExplorerHookState {
+    DWORD threadId = 0;
+    HHOOK hook = nullptr;
+    HHOOK retHook = nullptr;
+    HMODULE module = nullptr;
+};
 std::vector<ExplorerHookState> g_explorerHooks;
 
 std::wstring DataDir() {
@@ -629,7 +634,12 @@ bool ProbeExplorerXaml(HWND taskbar, int colorMode) {
             Log(line.str());
             return false;
         }
-        g_explorerHooks.push_back({ threadId, hook, adapter });
+        HHOOK retHook = nullptr;
+        if (auto retProc = reinterpret_cast<HOOKPROC>(
+                GetProcAddress(adapter, "TrayWhiteExplorerRetHook"))) {
+            retHook = SetWindowsHookExW(WH_CALLWNDPROCRET, retProc, adapter, threadId);
+        }
+        g_explorerHooks.push_back({ threadId, hook, retHook, adapter });
     }
 
     const UINT probeMessage = RegisterWindowMessageW(L"TrayWhite.ExplorerAdapter.ColorCommand.v2");
@@ -704,6 +714,7 @@ Mode EffectiveMode() {
 void ReleaseExplorerHooks() {
     for (auto& state : g_explorerHooks) {
         if (state.hook) UnhookWindowsHookEx(state.hook);
+        if (state.retHook) UnhookWindowsHookEx(state.retHook);
         // The adapter module stays loaded until this short-lived process
         // exits: unloading it right after removing the last hook made
         // Explorer's XAML tear down tray visuals while the module was going
