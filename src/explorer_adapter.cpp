@@ -756,8 +756,8 @@ struct PropertyWatch {
 };
 std::vector<PropertyWatch> g_propertyWatches;
 void SyncInputIndicatorNow(int mode);
-void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
-                      TintKind kind = TintKind::Silhouette);
+void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh,
+                      TintKind kind);
 
 void OnInputIndicatorPropertyChanged(const DependencyObject&, const DependencyProperty&) {
     if (g_nativeTrayMode == 1 || g_nativeTrayMode == 2) {
@@ -1340,73 +1340,30 @@ winrt::fire_and_forget RenderTintedIconAsync(
             } catch (...) {}
         };
 
-        // Fast path for SoftwareBitmapSource glyphs (the IME 中/英/A and the
-        // disabled "×"): read the bitmap buffer directly instead of waiting
-        // ~150 ms for a full XAML composition render. That is what otherwise
-        // exposed the native dark "×" before our white overlay was ready.
-        winrt::Windows::Graphics::Imaging::SoftwareBitmap softwareBitmap{ nullptr };
-        winrt::Windows::Graphics::Imaging::SoftwareBitmapBuffer fastBuffer{ nullptr };
-        winrt::Windows::Storage::Streams::IBuffer sourceBuffer{ nullptr };
-        std::vector<BYTE> fastPixels;
+        // Read the source glyph from an off-screen probe clone instead of
+        // unhiding the live Image (which caused the grey-background flash).
         const auto imageSource = image.Source();
-        int pixelWidth = 0;
-        int pixelHeight = 0;
-        BYTE* sourcePixels = nullptr;
-        bool usedFastPath = false;
-        if (auto sbs = imageSource.try_as<SoftwareBitmapSource>()) {
-            try {
-                auto raw = co_await sbs.GetBitmapAsync();
-                if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
-                softwareBitmap = raw.Convert(
-                    winrt::Windows::Graphics::Imaging::BitmapPixelFormat::Bgra8,
-                    winrt::Windows::Graphics::Imaging::BitmapAlphaMode::Premultiplied);
-                const int sw = softwareBitmap.PixelWidth();
-                const int sh = softwareBitmap.PixelHeight();
-                if (sw > 0 && sh > 0 && sw <= 256 && sh <= 256) {
-                    fastBuffer = softwareBitmap.LockBuffer(
-                        winrt::Windows::Graphics::Imaging::BitmapBufferAccessMode::Read);
-                    sourceBuffer = fastBuffer.CreateReference();
-                    BYTE* rawPixels = nullptr;
-                    if (GetBufferBytes(sourceBuffer, &rawPixels)) {
-                        if (sw == width && sh == height) {
-                            sourcePixels = rawPixels;
-                            pixelWidth = sw;
-                            pixelHeight = sh;
-                        } else {
-                            UpscaleBgraBilinear(rawPixels, sw, sh, fastPixels, width, height);
-                            sourcePixels = fastPixels.data();
-                            pixelWidth = width;
-                            pixelHeight = height;
-                        }
-                        usedFastPath = true;
-                    }
-                }
-            } catch (...) { usedFastPath = false; }
+        auto probe = state->probe.get();
+        if (!probe) { finish(false); co_return; }
+        probe.Source(imageSource);
+
+        RenderTargetBitmap rendered;
+        co_await rendered.RenderAsync(probe, width, height);
+        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+
+        int pixelWidth = static_cast<int>(rendered.PixelWidth());
+        int pixelHeight = static_cast<int>(rendered.PixelHeight());
+        if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
+            restoreOnFailure();
+            finish(false); co_return;
         }
-
-        // Fallback for other ImageSource types: read the source glyph from an
-        // off-screen probe clone instead of unhiding the live Image.
-        if (!usedFastPath) {
-            auto probe = state->probe.get();
-            if (!probe) { finish(false); co_return; }
-            probe.Source(imageSource);
-
-            RenderTargetBitmap rendered;
-            co_await rendered.RenderAsync(probe, width, height);
-            if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
-
-            pixelWidth = static_cast<int>(rendered.PixelWidth());
-            pixelHeight = static_cast<int>(rendered.PixelHeight());
-            if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
-                restoreOnFailure();
-                finish(false); co_return;
-            }
-            sourceBuffer = co_await rendered.GetPixelsAsync();
-            if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
-            if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
-                restoreOnFailure();
-                finish(false); co_return;
-            }
+        winrt::Windows::Storage::Streams::IBuffer sourceBuffer =
+            co_await rendered.GetPixelsAsync();
+        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+        BYTE* sourcePixels = nullptr;
+        if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
+            restoreOnFailure();
+            finish(false); co_return;
         }
         const size_t requiredBytes = static_cast<size_t>(pixelWidth) *
                                      static_cast<size_t>(pixelHeight) * 4;
@@ -1832,6 +1789,9 @@ void CollectInputIndicatorViews(const UIElement& element, int depth) {
         }
     } catch (...) {}
 }
+
+void SyncInputIndicatorSubtree(const UIElement& element, int mode,
+                               bool inIndicator, bool inLanguageBadge, int depth);
 
 // Lightweight per-frame check for newly created / swapped input-indicator glyphs
 // (notably the disabled "×" icon Explorer creates when Quick Settings opens).
