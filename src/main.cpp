@@ -77,6 +77,7 @@ double g_iconTo = 1.0;
 double g_iconFadeStart = 0.0;
 bool g_iconFading = false;
 ULONGLONG g_launchTick = 0;
+bool g_startupLaunch = false;
 bool g_explorerHooked = false;
 ULONGLONG g_lastAttachAttempt = 0;
 bool g_startupSyncDone = false;
@@ -966,7 +967,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         startup << L"Started. PID=" << GetCurrentProcessId()
                 << L" startup=" << (GetTickCount64() - g_launchTick) << L"ms"
                 << L" mode=" << ModeName(g_mode)
-                << (g_trayIconHidden ? L" trayHidden=1" : L"") << L".";
+                << (g_trayIconHidden ? L" trayHidden=1" : L"")
+                << L" args=" << (g_startupLaunch ? L"/startup" : L"none") << L".";
         Log(startup.str());
         return 0;
     }
@@ -1041,13 +1043,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     g_launchTick = GetTickCount64();
     const bool startupLaunch = cmdLine && wcsstr(cmdLine, kStartupArgument) != nullptr;
+    g_startupLaunch = startupLaunch;
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\TrayWhite.SingleInstance.v1");
     if (!singleInstance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         // An automatic second launch (logon task + Run key) must not reveal a
         // hidden icon or clear its persisted preference. Only an explicit user
-        // launch brings the tray icon back.
-        if (startupLaunch) {
+        // launch brings the tray icon back. During early boot also ignore any
+        // legacy/non-tagged automatic launcher so the hidden choice survives
+        // logon even if another startup entry lacks /startup.
+        if (startupLaunch ||
+            (ReadHiddenPreference() && GetTickCount64() < 90000)) {
             CloseHandle(singleInstance);
             return 0;
         }

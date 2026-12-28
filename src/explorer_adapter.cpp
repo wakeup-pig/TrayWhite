@@ -119,6 +119,8 @@ double EaseOutCubic(double t) {
 struct SavedForeground {
     winrt::weak_ref<TextBlock> element;
     Brush original{ nullptr };
+    std::wstring originalText;
+    bool textReplaced = false;
 };
 std::vector<SavedForeground> g_savedForegrounds;
 SolidColorBrush g_textBrush{ nullptr };
@@ -137,6 +139,15 @@ void UpdateTextBrushColor() {
 bool HasSavedForeground(const TextBlock& element);
 
 void ApplySavedTextForeground(const TextBlock& text, int mode) {
+    // Windows 11 draws the "IME disabled" indicator shown while a flyout is
+    // open as a U+EB90 disc with a transparent X cut-out. On a dark taskbar the
+    // cut-out exposes the dark underlay, so the X looks black even when the
+    // disc is white. Replace that one glyph with a plain multiplication sign
+    // (which has no cut-out) so it renders as a clean white X in dark mode and
+    // a clean black X in light mode, with no black intermediate frame.
+    const std::wstring currentText(text.Text().c_str());
+    const bool disabledImeGlyph = currentText == L"\uEB90";
+
     if (mode == 0) {
         for (auto it = g_savedForegrounds.begin(); it != g_savedForegrounds.end();) {
             auto saved = it->element.get();
@@ -146,6 +157,7 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
             }
             if (winrt::get_abi(saved) == winrt::get_abi(text)) {
                 saved.Foreground(it->original);
+                if (it->textReplaced) saved.Text(it->originalText);
                 it = g_savedForegrounds.erase(it);
             } else {
                 ++it;
@@ -155,7 +167,20 @@ void ApplySavedTextForeground(const TextBlock& text, int mode) {
     }
 
     if (!HasSavedForeground(text)) {
-        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground() });
+        g_savedForegrounds.push_back({ winrt::make_weak(text), text.Foreground(),
+                                       currentText, false });
+    }
+    for (auto& saved : g_savedForegrounds) {
+        auto savedElement = saved.element.get();
+        if (!savedElement) continue;
+        if (winrt::get_abi(savedElement) == winrt::get_abi(text)) {
+            if (disabledImeGlyph && !saved.textReplaced) {
+                saved.originalText = currentText;
+                saved.textReplaced = true;
+                text.Text(L"\u00D7");
+            }
+            break;
+        }
     }
     if (!g_textBrush) {
         g_textBrush = SolidColorBrush(winrt::Windows::UI::Color{ 255, 255, 255, 255 });
@@ -717,6 +742,60 @@ std::vector<std::shared_ptr<TintedIconState>> g_tintedIcons;
 // can rescan for icons Explorer rebuilt (e.g. when the input method changes)
 // without waiting for the next full probe.
 winrt::weak_ref<UIElement> g_trayRoot;
+
+// Synchronous dependency-property watches on the input-indicator subtree.
+// Explorer replaces the IME glyph (Image.Source or ContentPresenter.Content)
+// inside the same UI-thread call that later renders the frame; our 16 ms poll
+// used to see the native dark glyph only after it had already hit the screen.
+// These callbacks fire before that frame is composed, so the glyph is hidden
+// and its white replacement is queued immediately.
+struct PropertyWatch {
+    winrt::weak_ref<DependencyObject> object;
+    DependencyProperty property{ nullptr };
+    int64_t token = 0;
+};
+std::vector<PropertyWatch> g_propertyWatches;
+void SyncInputIndicatorNow(int mode);
+void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
+                      TintKind kind = TintKind::Silhouette);
+
+void OnInputIndicatorPropertyChanged(const DependencyObject&, const DependencyProperty&) {
+    if (g_nativeTrayMode == 1 || g_nativeTrayMode == 2) {
+        SyncInputIndicatorNow(g_nativeTrayMode);
+    }
+}
+
+void WatchInputIndicatorProperty(const DependencyObject& object,
+                                 const DependencyProperty& property) {
+    if (!object || !property) return;
+    const auto identity = winrt::get_abi(object);
+    for (const auto& watch : g_propertyWatches) {
+        auto current = watch.object.get();
+        if (current && winrt::get_abi(current) == identity &&
+            winrt::get_abi(watch.property) == winrt::get_abi(property)) {
+            return;
+        }
+    }
+    try {
+        const int64_t token = object.RegisterPropertyChangedCallback(
+            property,
+            winrt::Windows::UI::Xaml::DependencyPropertyChangedCallback(
+                &OnInputIndicatorPropertyChanged));
+        g_propertyWatches.push_back({ winrt::make_weak(object), property, token });
+    } catch (...) {}
+}
+
+void ClearInputIndicatorWatches() {
+    for (const auto& watch : g_propertyWatches) {
+        auto current = watch.object.get();
+        if (current && watch.property) {
+            try {
+                current.UnregisterPropertyChangedCallback(watch.property, watch.token);
+            } catch (...) {}
+        }
+    }
+    g_propertyWatches.clear();
+}
 
 // Colour transitions run on a DispatcherTimer owned by Explorer's UI thread.
 // It only runs for the few hundred milliseconds a fade takes and is stopped
@@ -1608,6 +1687,13 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
             ++state->generation;
             state->pending = false;
         }
+        if (mode == 1 && state->kind == TintKind::Silhouette && source) {
+            // Explorer just swapped in a fresh native glyph (e.g. the dark
+            // "英" on flyout close). Hide it synchronously before its first
+            // frame is composed; the white overlay stays visible until the
+            // direct SoftwareBitmapSource read produces the new silhouette.
+            try { image.Opacity(0.0); } catch (...) {}
+        }
     }
 
     if (mode == 2 && state->kind == TintKind::Silhouette) {
@@ -1703,6 +1789,7 @@ void RefreshTintedIcons() {
         // icon is tinted within one tick instead of waiting for the 3 s probe.
         int changed = 0;
         ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
+        SyncInputIndicatorNow(mode);
         SweepTintedIcons();
         ScanTrayImages(tray, 0, false, false, false, false, false, false, mode, slowDue);
         return;
@@ -1746,51 +1833,13 @@ void CollectInputIndicatorViews(const UIElement& element, int depth) {
     } catch (...) {}
 }
 
-void RefreshInputIndicatorImagesIn(const UIElement& element, int mode, int depth) {
-    if (depth > 8) return;
-    try {
-        if (auto framework = element.try_as<FrameworkElement>()) {
-            const std::wstring name(framework.Name().c_str());
-            if (name != L"TrayWhiteImageTintOverlay" && name != L"TrayWhiteImageTintFade") {
-                if (auto image = framework.try_as<Image>()) {
-                    const auto source = image.Source();
-                    const uintptr_t identity = source
-                        ? reinterpret_cast<uintptr_t>(winrt::get_abi(source)) : 0;
-                    TintKind kind = TintKind::Silhouette;
-                    try {
-                        auto parent = VisualTreeHelper::GetParent(image);
-                        for (int up = 0; parent && up < 4; ++up) {
-                            if (auto parentFramework = parent.try_as<FrameworkElement>()) {
-                                if (winrt::get_class_name(parentFramework) ==
-                                    L"SystemTray.LanguageImageIconContent") {
-                                    kind = TintKind::LanguageBadge;
-                                    break;
-                                }
-                            }
-                            parent = VisualTreeHelper::GetParent(parent);
-                        }
-                    } catch (...) {}
-                    auto state = FindTintedIcon(image);
-                    if (!state || state->trackedSource != identity) {
-                        UpdateTintedIcon(image, mode, true, kind);
-                    }
-                }
-            }
-        }
-        const int count = VisualTreeHelper::GetChildrenCount(element);
-        for (int i = 0; i < count; ++i) {
-            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
-            if (child) RefreshInputIndicatorImagesIn(child, mode, depth + 1);
-        }
-    } catch (...) {}
-}
-
-// Lightweight 40 ms check for newly created / swapped input-indicator glyphs
+// Lightweight per-frame check for newly created / swapped input-indicator glyphs
 // (notably the disabled "×" icon Explorer creates when Quick Settings opens).
 // Only the two small input-indicator IconView subtrees are visited, so idle
 // cost stays negligible.
 void RefreshInputIndicatorIcons() {
-    if (g_nativeTrayMode != 1) return;
+    if (g_nativeTrayMode != 1 && g_nativeTrayMode != 2) return;
+    const int mode = g_nativeTrayMode;
     auto tray = g_trayRoot.get();
     if (!tray) return;
     if (!g_inputIndicatorViewsReady) {
@@ -1804,14 +1853,18 @@ void RefreshInputIndicatorIcons() {
         bool attached = false;
         try { attached = view && VisualTreeHelper::GetParent(view) != nullptr; } catch (...) {}
         if (attached) {
-            RefreshInputIndicatorImagesIn(view, 1, 0);
+            SyncInputIndicatorSubtree(view, mode, true, false, 0);
             cacheValid = true;
             ++it;
         } else {
             it = g_inputIndicatorViews.erase(it);
         }
     }
-    if (!cacheValid) g_inputIndicatorViewsReady = false;
+    if (!cacheValid) {
+        g_inputIndicatorViewsReady = false;
+        SyncInputIndicatorNow(mode);
+    }
+    SweepTintedIcons();
 }
 
 void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
@@ -1914,30 +1967,88 @@ void SweepTintedIcons() {
     }
 }
 
+void SyncInputIndicatorSubtree(const UIElement& element, int mode,
+                               bool inIndicator, bool inLanguageBadge, int depth) {
+    if (depth > 25) return;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        bool nextIndicator = inIndicator;
+        bool nextBadge = inLanguageBadge;
+        if (framework) {
+            const std::wstring name(framework.Name().c_str());
+            if (name == L"TrayWhiteImageTintOverlay" || name == L"TrayWhiteImageTintFade") return;
+            const std::wstring classText(winrt::get_class_name(framework).c_str());
+            if (classText == L"SystemTray.LanguageImageIconContent") nextBadge = true;
+            std::wstring accessibleName;
+            try {
+                accessibleName = winrt::Windows::UI::Xaml::Automation::
+                    AutomationProperties::GetName(framework).c_str();
+            } catch (...) {}
+            if (classText == L"SystemTray.IconView" &&
+                accessibleName.find(L"任务栏输入指示") != std::wstring::npos) {
+                nextIndicator = true;
+                if (auto contentControl = framework.try_as<
+                        winrt::Windows::UI::Xaml::Controls::ContentControl>()) {
+                    WatchInputIndicatorProperty(contentControl,
+                        winrt::Windows::UI::Xaml::Controls::ContentControl::ContentProperty());
+                }
+            }
+            if (nextIndicator && classText == L"Windows.UI.Xaml.Controls.ContentPresenter") {
+                if (auto presenter = framework.try_as<
+                        winrt::Windows::UI::Xaml::Controls::ContentPresenter>()) {
+                    WatchInputIndicatorProperty(presenter,
+                        winrt::Windows::UI::Xaml::Controls::ContentPresenter::ContentProperty());
+                }
+            }
+            if (nextIndicator) {
+                if (auto text = framework.try_as<TextBlock>()) {
+                    ApplySavedTextForeground(text, mode);
+                } else if (auto image = framework.try_as<Image>()) {
+                    WatchInputIndicatorProperty(image, Image::SourceProperty());
+                    UpdateTintedIcon(image, mode, true,
+                        nextBadge ? TintKind::LanguageBadge : TintKind::Silhouette);
+                }
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) SyncInputIndicatorSubtree(child, mode, nextIndicator, nextBadge, depth + 1);
+        }
+    } catch (...) {}
+}
+
+// Called synchronously from dependency-property change callbacks (before
+// Explorer renders the new IME glyph) and from the fast refresh tick.
+void SyncInputIndicatorNow(int mode) {
+    auto tray = g_trayRoot.get();
+    if (!tray) return;
+    SyncInputIndicatorSubtree(tray, mode, false, false, 0);
+}
+
 bool IsTrackedOverlay(const UIElement& element) {
-    // Compare as the same projected type: the ABI pointers of different
-    // interfaces on one WinRT object (UIElement vs Image) are not equal.
-    auto image = element.try_as<Image>();
-    if (!image) return false;
     for (const auto& state : g_tintedIcons) {
         auto overlay = state->overlay.get();
-        if (overlay && overlay == image) return true;
+        if (overlay && overlay == element) return true;
         auto fade = state->fadeOverlay.get();
-        if (fade && fade == image) return true;
+        if (fade && fade == element) return true;
+        auto probe = state->probe.get();
+        if (probe && probe == element) return true;
+        auto probeHost = state->probeHost.get();
+        if (probeHost && probeHost == element) return true;
     }
     return false;
 }
 
-void CollectUntrackedOverlays(const UIElement& element, int depth, std::vector<Image>& stale) {
+void CollectUntrackedOverlays(const UIElement& element, int depth,
+                              std::vector<FrameworkElement>& stale) {
     if (depth > 25) return;
     try {
         auto framework = element.try_as<FrameworkElement>();
         if (framework) {
             const std::wstring name(framework.Name().c_str());
             if (name == L"TrayWhiteImageTintOverlay" || name == L"TrayWhiteImageTintFade") {
-                if (!IsTrackedOverlay(element)) {
-                    if (auto image = framework.try_as<Image>()) stale.push_back(image);
-                }
+                if (!IsTrackedOverlay(element)) stale.push_back(framework);
                 return;
             }
         }
@@ -1950,7 +2061,7 @@ void CollectUntrackedOverlays(const UIElement& element, int depth, std::vector<I
 }
 
 void RemoveUntrackedOverlays(const UIElement& root) {
-    std::vector<Image> stale;
+    std::vector<FrameworkElement> stale;
     CollectUntrackedOverlays(root, 0, stale);
     for (const auto& overlay : stale) {
         try {
@@ -2091,9 +2202,11 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
     if (mode != 0) {
+        SyncInputIndicatorNow(mode);
         ScanTrayImages(tray, 0, false, false, false, false, false, false, mode);
         SweepTintedIcons();
     } else {
+        ClearInputIndicatorWatches();
         g_textBrush = nullptr;
         // Explorer keeps running after TrayWhite exits. Drop every XAML/WinRT
         // reference here, on Explorer's UI thread, instead of letting static
@@ -2101,6 +2214,9 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
         for (auto& saved : g_savedForegrounds) {
             if (auto element = saved.element.get()) {
                 try { element.Foreground(saved.original); } catch (...) {}
+                if (saved.textReplaced) {
+                    try { element.Text(saved.originalText); } catch (...) {}
+                }
             }
         }
         g_savedForegrounds.clear();
