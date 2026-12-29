@@ -1518,10 +1518,18 @@ winrt::fire_and_forget RenderTintedIconAsync(
         } else {
             for (size_t i = 0; i < requiredBytes; i += 4) {
                 const BYTE alpha = sourcePixels[i + 3];
-                targetPixels[i + 0] = alpha;
-                targetPixels[i + 1] = alpha;
-                targetPixels[i + 2] = alpha;
-                targetPixels[i + 3] = alpha;
+                if (softwareSource) {
+                    // DEBUG: solid red where source has coverage
+                    targetPixels[i + 0] = 0;
+                    targetPixels[i + 1] = 0;
+                    targetPixels[i + 2] = alpha;
+                    targetPixels[i + 3] = alpha;
+                } else {
+                    targetPixels[i + 0] = alpha;
+                    targetPixels[i + 1] = alpha;
+                    targetPixels[i + 2] = alpha;
+                    targetPixels[i + 3] = alpha;
+                }
             }
         }
         tinted.Invalidate();
