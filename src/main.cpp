@@ -916,7 +916,7 @@ void SetMode(Mode mode) {
 
 void ShowMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | (g_mode == Mode::Auto ? MF_CHECKED : 0), 1, L"自动跟随背景");
+    AppendMenuW(menu, MF_STRING | (g_mode == Mode::Auto ? MF_CHECKED : 0), 1, L"自动");
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::White ? MF_CHECKED : 0), 2, L"白色");
     AppendMenuW(menu, MF_STRING | (g_mode == Mode::Black ? MF_CHECKED : 0), 3, L"黑色");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1063,8 +1063,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
         // launch brings the tray icon back. During early boot also ignore any
         // legacy/non-tagged automatic launcher so the hidden choice survives
         // logon even if another startup entry lacks /startup.
-        if (startupLaunch ||
-            (ReadHiddenPreference() && GetTickCount64() < 90000)) {
+        // Windows can delay Run-key entries well past the first boot minute.
+        // During the logon window never let an untagged automatic launch undo
+        // a persisted hidden choice; only a deliberate launch from the
+        // desktop or Start menu after logon brings the icon back.
+        const bool hidden = ReadHiddenPreference();
+        if (startupLaunch || (hidden && GetTickCount64() < 600000)) {
+            if (hidden) Log(L"Automatic launch ignored while tray icon is hidden.");
             CloseHandle(singleInstance);
             return 0;
         }

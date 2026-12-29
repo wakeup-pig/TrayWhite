@@ -1326,16 +1326,54 @@ winrt::fire_and_forget RenderTintedIconAsync(
             } catch (...) {}
         };
 
-        // Read the source glyph from an off-screen probe clone instead of
-        // unhiding the live Image (which caused the grey-background flash).
+        // SoftwareBitmapSource is single-subscriber on Windows 11: assigning
+        // it to an off-screen probe clone often renders an empty bitmap (and
+        // can disturb the live Image), which let the green WeChat input badge
+        // show through in dark mode. For that source type render the live
+        // Image directly, temporarily making it renderable beneath the
+        // existing overlay so no green frame is exposed.
         const auto imageSource = image.Source();
-        auto probe = state->probe.get();
-        if (!probe) { finish(false); co_return; }
-        probe.Source(imageSource);
+        bool softwareSource = false;
+        if (imageSource) {
+            try {
+                softwareSource = winrt::get_class_name(imageSource) ==
+                    L"Windows.UI.Xaml.Media.Imaging.SoftwareBitmapSource";
+            } catch (...) {}
+        }
 
         RenderTargetBitmap rendered;
-        co_await rendered.RenderAsync(probe, width, height);
+        bool renderOk = true;
+        if (softwareSource) {
+            const double savedOpacity = image.Opacity();
+            struct OpacityGuard {
+                winrt::weak_ref<Image> weak;
+                double value;
+                ~OpacityGuard() {
+                    if (auto img = weak.get()) {
+                        try { img.Opacity(value); } catch (...) {}
+                    }
+                }
+            } opacityGuard{ winrt::make_weak(image), savedOpacity };
+            try {
+                if (state->whiteShown && state->everShown && oldOverlay && oldOverlay.Source()) {
+                    image.Opacity(1.0);
+                } else {
+                    image.ClearValue(UIElement::OpacityProperty());
+                }
+                co_await rendered.RenderAsync(image, width, height);
+            } catch (...) { renderOk = false; }
+        } else {
+            // For other source types read the glyph from an off-screen probe
+            // clone instead of unhiding the live Image (grey-background flash).
+            auto probe = state->probe.get();
+            if (!probe) { finish(false); co_return; }
+            probe.Source(imageSource);
+            try {
+                co_await rendered.RenderAsync(probe, width, height);
+            } catch (...) { renderOk = false; }
+        }
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+        if (!renderOk) { restoreOnFailure(); finish(false); co_return; }
 
         int pixelWidth = static_cast<int>(rendered.PixelWidth());
         int pixelHeight = static_cast<int>(rendered.PixelHeight());
@@ -1380,9 +1418,14 @@ winrt::fire_and_forget RenderTintedIconAsync(
             }
         }
         if (covered == 0) {
-            // The icon bitmap was not ready when rendered; keep the current
-            // visuals and try again on the next refresh.
-            restoreOnFailure();
+            // The icon bitmap was not ready when rendered. Never reveal the
+            // native green/coloured glyph once a monochrome overlay is in
+            // place; keep it hidden and retry on the next refresh.
+            if (state->everShown && state->whiteShown) {
+                try { image.Opacity(0.0); } catch (...) {}
+            } else {
+                restoreOnFailure();
+            }
             if (!state->zeroLogged) {
                 state->zeroLogged = true;
                 std::wstringstream line;
@@ -2077,6 +2120,58 @@ void CollectUntrackedOverlays(const UIElement& element, int depth,
     } catch (...) {}
 }
 
+// Fade overlays are strictly transient crossfade layers. If a mode switch or
+// killed process leaves one stuck on top, it can cover our monochrome overlay
+// with the original coloured glyph (e.g. the green WeChat input badge). Drop
+// every fade layer on each mode pass and clear their state references.
+void CollectStaleFadeOverlays(const UIElement& element, int depth,
+                              std::vector<FrameworkElement>& stale) {
+    if (depth > 25) return;
+    try {
+        auto framework = element.try_as<FrameworkElement>();
+        if (framework) {
+            const std::wstring name(framework.Name().c_str());
+            if (name == L"TrayWhiteImageTintFade") {
+                stale.push_back(framework);
+                return;
+            }
+        }
+        const int count = VisualTreeHelper::GetChildrenCount(element);
+        for (int i = 0; i < count; ++i) {
+            auto child = VisualTreeHelper::GetChild(element, i).try_as<UIElement>();
+            if (child) CollectStaleFadeOverlays(child, depth + 1, stale);
+        }
+    } catch (...) {}
+}
+
+void ClearStaleFadeOverlays(const UIElement& root) {
+    std::vector<FrameworkElement> stale;
+    CollectStaleFadeOverlays(root, 0, stale);
+    for (const auto& fade : stale) {
+        try {
+            auto parent = VisualTreeHelper::GetParent(fade).try_as<Panel>();
+            if (!parent) continue;
+            auto children = parent.Children();
+            for (uint32_t index = 0; index < children.Size(); ++index) {
+                if (children.GetAt(index) == fade) {
+                    children.RemoveAt(index);
+                    break;
+                }
+            }
+        } catch (...) {}
+    }
+    for (const auto& state : g_tintedIcons) {
+        state->fadeOverlay = nullptr;
+        if (state->fadeKind == FadeKind::BadgeCrossfade) {
+            state->fadeActive = false;
+            state->fadeKind = FadeKind::None;
+            if (auto overlay = state->overlay.get()) {
+                try { overlay.Opacity(state->originalOpacityValue); } catch (...) {}
+            }
+        }
+    }
+}
+
 void RemoveUntrackedOverlays(const UIElement& root) {
     std::vector<FrameworkElement> stale;
     CollectUntrackedOverlays(root, 0, stale);
@@ -2222,6 +2317,7 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
         g_inputIndicatorViewsReady = false;
     }
     RemoveUntrackedOverlays(tray);
+    ClearStaleFadeOverlays(tray);
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
     if (mode != 0) {
