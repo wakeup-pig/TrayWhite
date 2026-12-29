@@ -704,6 +704,7 @@ struct TintedIconState {
     int readyMode = 0;
     TintKind kind = TintKind::Silhouette;
     bool pending = false;
+    int pendingMode = 0;
     bool whiteShown = false;
     bool zeroLogged = false;
     bool hotRefresh = false;
@@ -1428,16 +1429,6 @@ winrt::fire_and_forget RenderTintedIconAsync(
         }
 
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
-        if (state->kind == TintKind::LanguageBadge && !state->zeroLogged) {
-            std::wstringstream diag;
-            diag << L"LanguageBadge diag: mode=" << targetMode
-                 << L" have=" << (havePixels ? 1 : 0)
-                 << L" sw=" << (softwareSource ? 1 : 0)
-                 << L" size=" << pixelWidth << L"x" << pixelHeight
-                 << L" covered=" << covered << L" redSum=" << redSum
-                 << L" alphaSum=" << alphaSum;
-            Log(diag.str());
-        }
         if (!havePixels) {
             // Never reveal the native green/coloured glyph once a monochrome
             // overlay is in place; keep it hidden and retry on the next tick.
@@ -1745,20 +1736,17 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
 
     if (!source) return;
     if (state->pending) {
-        // The badge follows mode switches immediately: drop an in-flight
-        // render for the old colour instead of waiting for it.
-        if (state->kind != TintKind::LanguageBadge) return;
+        // The composition-frame guard calls this once per frame. Never start a
+        // second render while one is in flight for the same mode, otherwise the
+        // generation counter starves the async render and the badge's overlay
+        // never becomes ready (leaving the native green icon visible).
+        // Only a real mode change cancels an in-flight badge render.
+        if (state->kind != TintKind::LanguageBadge || state->pendingMode == mode) return;
         state->pending = false;
     }
     if (image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
-    if (state->kind == TintKind::LanguageBadge && !state->zeroLogged) {
-        std::wstringstream enter;
-        enter << L"LanguageBadge update: mode=" << mode << L" gen=" << state->generation
-              << L" w=" << image.ActualWidth() << L" x=" << image.ActualHeight()
-              << L" readyMode=" << state->readyMode << L" whiteShown=" << state->whiteShown;
-        Log(enter.str());
-    }
     state->pending = true;
+    state->pendingMode = mode;
     ++state->generation;
     RenderTintedIconAsync(winrt::make_weak(image), state, state->generation, mode);
 }
