@@ -1539,10 +1539,10 @@ winrt::fire_and_forget RenderTintedIconAsync(
             overlay.Source(tinted);
             overlay.Visibility(Visibility::Visible);
             ApplySilhouetteFrame(state, visual);
-            state->whiteShown = visual >= 0.5;
-            state->readyMode = visual >= 0.5 ? targetMode : 0;
-            state->everShown = true;
         }
+        state->whiteShown = visual >= 0.5;
+        state->readyMode = visual >= 0.5 ? targetMode : 0;
+        state->everShown = true;
         state->lastHash = hash;
         state->lastWidth = pixelWidth;
         state->lastHeight = pixelHeight;
