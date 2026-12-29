@@ -76,6 +76,8 @@ double g_iconFrom = 1.0;
 double g_iconTo = 1.0;
 double g_iconFadeStart = 0.0;
 bool g_iconFading = false;
+bool g_iconNeedsSync = false;
+ULONGLONG g_iconLastRetryTick = 0;
 // Explorer may still hold a reference to an HICON briefly after NIM_MODIFY;
 // destroying it immediately makes the tray keep showing a stale icon.
 struct RetiredTrayIcon { HICON icon; double retiredAt; };
@@ -400,6 +402,7 @@ bool AddTrayIcon() {
     g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
     lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
     g_trayIconAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+    if (g_trayIconAdded) g_iconNeedsSync = true;
     return g_trayIconAdded;
 }
 
@@ -838,21 +841,32 @@ void SwapAdaptiveTrayIcon(double whiteLevel) {
     g_adaptiveTrayIcon = next;
     g_iconWhite = whiteLevel < 0.0 ? 0.0 : (whiteLevel > 1.0 ? 1.0 : whiteLevel);
     bool modified = false;
+    DWORD error = 0;
     if (g_hwnd && g_trayIconAdded) {
+        // Explorer rejects NIM_MODIFY with NIF_ICON alone on some builds;
+        // keep the full flag set so the update is always accepted.
         g_nid.hIcon = next;
-        g_nid.uFlags = NIF_ICON;
+        g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         modified = Shell_NotifyIconW(NIM_MODIFY, &g_nid) != FALSE;
+        error = modified ? 0 : GetLastError();
+        g_iconNeedsSync = !modified;
+        g_iconLastRetryTick = GetTickCount64();
+    } else {
+        g_iconNeedsSync = true;
     }
     static double lastLoggedWhite = -1.0;
     static ULONGLONG lastLogTick = 0;
     const ULONGLONG tick = GetTickCount64();
-    if (std::abs(g_iconWhite - lastLoggedWhite) > 0.49 ||
+    if ((!modified && error != 0) || std::abs(g_iconWhite - lastLoggedWhite) > 0.49 ||
         (tick - lastLogTick > 4000 && std::abs(g_iconWhite - lastLoggedWhite) > 0.01)) {
         lastLoggedWhite = g_iconWhite;
         lastLogTick = tick;
         std::wstringstream line;
         line << L"Own tray icon whiteLevel=" << std::fixed << std::setprecision(2)
-             << g_iconWhite << L" NIM_MODIFY=" << (modified ? L"ok" : L"skip");
+             << g_iconWhite << L" NIM_MODIFY=" << (modified ? L"ok"
+                 : (g_trayIconAdded ? L"fail" : L"skip"))
+             << L" added=" << (g_trayIconAdded ? 1 : 0);
+        if (error) line << L" err=" << error;
         Log(line.str());
     }
     RetireTrayIcon(previous);
@@ -1043,6 +1057,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         UpdateTrayIconForBackdrop();
         AdvanceAdaptiveTrayIcon();
+        // If Explorer was not ready when the icon was added or a NIM_MODIFY
+        // failed, retry with the current colour until the shell accepts it.
+        if (g_iconNeedsSync && g_hwnd && g_trayIconAdded && !g_iconFading &&
+            timerTick - g_iconLastRetryTick >= 500) {
+            SwapAdaptiveTrayIcon(g_iconWhite);
+        }
         // Shell_NotifyIcon can fail transiently while Explorer is busy (for
         // example right after a forced restart); keep trying until it takes.
         if (!g_trayIconHidden && !g_trayIconAdded && AddTrayIcon()) {
