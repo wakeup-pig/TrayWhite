@@ -1428,6 +1428,16 @@ winrt::fire_and_forget RenderTintedIconAsync(
         }
 
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+        if (state->kind == TintKind::LanguageBadge && !state->zeroLogged) {
+            std::wstringstream diag;
+            diag << L"LanguageBadge diag: mode=" << targetMode
+                 << L" have=" << (havePixels ? 1 : 0)
+                 << L" sw=" << (softwareSource ? 1 : 0)
+                 << L" size=" << pixelWidth << L"x" << pixelHeight
+                 << L" covered=" << covered << L" redSum=" << redSum
+                 << L" alphaSum=" << alphaSum;
+            Log(diag.str());
+        }
         if (!havePixels) {
             // Never reveal the native green/coloured glyph once a monochrome
             // overlay is in place; keep it hidden and retry on the next tick.
