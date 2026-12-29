@@ -1076,6 +1076,11 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(
         overlay.Name(L"TrayWhiteImageTintOverlay");
     } catch (...) {}
     ConfigureOverlayLike(overlay, image);
+    // Explorer can assign Canvas.ZIndex to the native Image; our overlay must
+    // paint above it regardless of child order.
+    try {
+        winrt::Windows::UI::Xaml::Controls::Canvas::SetZIndex(overlay, 100);
+    } catch (...) {}
     overlay.Opacity(state->originalOpacityValue);
     overlay.Visibility(Visibility::Collapsed);
     children.InsertAt(index + 1, overlay);
@@ -1090,6 +1095,7 @@ std::shared_ptr<TintedIconState> CreateTintedIconState(
         using winrt::Windows::UI::Xaml::VerticalAlignment;
         Canvas probeHost;
         probeHost.Name(L"TrayWhiteImageTintOverlay");
+        Canvas::SetZIndex(probeHost, -100);
         probeHost.IsHitTestVisible(false);
         probeHost.Width(64.0);
         probeHost.Height(64.0);
@@ -1176,6 +1182,7 @@ bool StartBadgeCrossfade(const std::shared_ptr<TintedIconState>& state,
     try {
         fade.Name(L"TrayWhiteImageTintFade");
         ConfigureOverlayLike(fade, overlay);
+        try { winrt::Windows::UI::Xaml::Controls::Canvas::SetZIndex(fade, 101); } catch (...) {}
         fade.Source(oldSource);
         const double base = state->originalOpacityValue;
         const double current = overlay.Opacity();
