@@ -1528,6 +1528,22 @@ winrt::fire_and_forget RenderTintedIconAsync(
 
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
         const bool shouldLog = !wasShown || static_cast<int>(covered) != state->lastCovered;
+        if (softwareSource && !state->zeroLogged) {
+            const size_t sample = (pixelHeight / 2) * pixelWidth + (pixelWidth / 4);
+            const size_t offset = sample * 4;
+            std::wstringstream diag;
+            diag << L"SoftwareBitmapSource tint diag: kind=" << (state->kind == TintKind::LanguageBadge ? L"badge" : L"silhouette")
+                 << L" mode=" << targetMode << L" src=" << static_cast<int>(sourcePixels[offset])
+                 << L"," << static_cast<int>(sourcePixels[offset + 1]) << L","
+                 << static_cast<int>(sourcePixels[offset + 2]) << L","
+                 << static_cast<int>(sourcePixels[offset + 3])
+                 << L" tinted=" << static_cast<int>(targetPixels[offset])
+                 << L"," << static_cast<int>(targetPixels[offset + 1]) << L","
+                 << static_cast<int>(targetPixels[offset + 2]) << L","
+                 << static_cast<int>(targetPixels[offset + 3])
+                 << L" covered=" << covered << L" redSum=" << redSum << L" alphaSum=" << alphaSum;
+            Log(diag.str());
+        }
         const double base = state->originalOpacityValue;
 
         if (state->kind == TintKind::LanguageBadge) {
