@@ -1333,12 +1333,10 @@ winrt::fire_and_forget RenderTintedIconAsync(
             } catch (...) {}
         };
 
-        // SoftwareBitmapSource is single-subscriber on Windows 11: assigning
-        // it to an off-screen probe clone often renders an empty bitmap (and
-        // can disturb the live Image), which let the green WeChat input badge
-        // show through in dark mode. For that source type render the live
-        // Image directly, temporarily making it renderable beneath the
-        // existing overlay so no green frame is exposed.
+        // Read the glyph from an off-screen probe clone first (v35 technique:
+        // never disturbs the live Image). Some Windows 11 SoftwareBitmapSource
+        // glyphs render blank in that clone; for those, fall back to rendering
+        // the live Image while our existing overlay masks the native colours.
         const auto imageSource = image.Source();
         bool softwareSource = false;
         if (imageSource) {
@@ -1348,9 +1346,64 @@ winrt::fire_and_forget RenderTintedIconAsync(
             } catch (...) {}
         }
 
-        RenderTargetBitmap rendered;
-        bool renderOk = true;
-        if (softwareSource) {
+        winrt::Windows::Storage::Streams::IBuffer sourceBuffer{ nullptr };
+        BYTE* sourcePixels = nullptr;
+        int pixelWidth = 0;
+        int pixelHeight = 0;
+        size_t requiredBytes = 0;
+        size_t covered = 0;
+        size_t alphaSum = 0;
+        size_t redSum = 0;
+        uint64_t hash = 1469598103934665603ULL ^ static_cast<uint64_t>(targetMode);
+
+        auto readRenderedAsync = [&](RenderTargetBitmap const& rendered)
+            -> winrt::Windows::Foundation::IAsyncOperation<bool> {
+            pixelWidth = static_cast<int>(rendered.PixelWidth());
+            pixelHeight = static_cast<int>(rendered.PixelHeight());
+            if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
+                co_return false;
+            }
+            sourceBuffer = co_await rendered.GetPixelsAsync();
+            if (!sourceBuffer || !GetBufferBytes(sourceBuffer, &sourcePixels)) co_return false;
+            requiredBytes = static_cast<size_t>(pixelWidth) *
+                            static_cast<size_t>(pixelHeight) * 4;
+            if (sourceBuffer.Length() < requiredBytes || !sourcePixels) co_return false;
+            covered = 0;
+            alphaSum = 0;
+            redSum = 0;
+            hash = 1469598103934665603ULL ^ static_cast<uint64_t>(targetMode);
+            for (size_t i = 0; i < requiredBytes; i += 4) {
+                const BYTE alpha = sourcePixels[i + 3];
+                if (alpha) {
+                    ++covered;
+                    alphaSum += alpha;
+                    redSum += sourcePixels[i + 2];
+                }
+                if (state->kind == TintKind::LanguageBadge) {
+                    for (size_t channel = 0; channel < 4; ++channel) {
+                        hash ^= static_cast<uint64_t>(sourcePixels[i + channel]);
+                        hash *= 1099511628211ULL;
+                    }
+                } else {
+                    hash ^= static_cast<uint64_t>(alpha);
+                    hash *= 1099511628211ULL;
+                }
+            }
+            co_return covered > 0;
+        };
+
+        bool havePixels = false;
+        if (auto probe = state->probe.get()) {
+            try {
+                probe.Source(imageSource);
+                RenderTargetBitmap rendered;
+                co_await rendered.RenderAsync(probe, width, height);
+                if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+                havePixels = co_await readRenderedAsync(rendered);
+            } catch (...) { havePixels = false; }
+        }
+
+        if (!havePixels && softwareSource) {
             const double savedOpacity = image.Opacity();
             struct OpacityGuard {
                 winrt::weak_ref<Image> weak;
@@ -1367,67 +1420,17 @@ winrt::fire_and_forget RenderTintedIconAsync(
                 } else {
                     image.ClearValue(UIElement::OpacityProperty());
                 }
+                RenderTargetBitmap rendered;
                 co_await rendered.RenderAsync(image, width, height);
-            } catch (...) { renderOk = false; }
-        } else {
-            // For other source types read the glyph from an off-screen probe
-            // clone instead of unhiding the live Image (grey-background flash).
-            auto probe = state->probe.get();
-            if (!probe) { finish(false); co_return; }
-            probe.Source(imageSource);
-            try {
-                co_await rendered.RenderAsync(probe, width, height);
-            } catch (...) { renderOk = false; }
-        }
-        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
-        if (!renderOk) { restoreOnFailure(); finish(false); co_return; }
-
-        int pixelWidth = static_cast<int>(rendered.PixelWidth());
-        int pixelHeight = static_cast<int>(rendered.PixelHeight());
-        if (pixelWidth <= 0 || pixelHeight <= 0 || pixelWidth > 256 || pixelHeight > 256) {
-            restoreOnFailure();
-            finish(false); co_return;
-        }
-        winrt::Windows::Storage::Streams::IBuffer sourceBuffer =
-            co_await rendered.GetPixelsAsync();
-        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
-        BYTE* sourcePixels = nullptr;
-        if (!GetBufferBytes(sourceBuffer, &sourcePixels)) {
-            restoreOnFailure();
-            finish(false); co_return;
-        }
-        const size_t requiredBytes = static_cast<size_t>(pixelWidth) *
-                                     static_cast<size_t>(pixelHeight) * 4;
-        if (sourceBuffer.Length() < requiredBytes || !sourcePixels) {
-            restoreOnFailure();
-            finish(false); co_return;
+                if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+                havePixels = co_await readRenderedAsync(rendered);
+            } catch (...) { havePixels = false; }
         }
 
-        size_t covered = 0;
-        size_t alphaSum = 0;
-        size_t redSum = 0;
-        uint64_t hash = 1469598103934665603ULL ^ static_cast<uint64_t>(targetMode);
-        for (size_t i = 0; i < requiredBytes; i += 4) {
-            const BYTE alpha = sourcePixels[i + 3];
-            if (alpha) {
-                ++covered;
-                alphaSum += alpha;
-                redSum += sourcePixels[i + 2];
-            }
-            if (state->kind == TintKind::LanguageBadge) {
-                for (size_t channel = 0; channel < 4; ++channel) {
-                    hash ^= static_cast<uint64_t>(sourcePixels[i + channel]);
-                    hash *= 1099511628211ULL;
-                }
-            } else {
-                hash ^= static_cast<uint64_t>(alpha);
-                hash *= 1099511628211ULL;
-            }
-        }
-        if (covered == 0) {
-            // The icon bitmap was not ready when rendered. Never reveal the
-            // native green/coloured glyph once a monochrome overlay is in
-            // place; keep it hidden and retry on the next refresh.
+        if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
+        if (!havePixels) {
+            // Never reveal the native green/coloured glyph once a monochrome
+            // overlay is in place; keep it hidden and retry on the next tick.
             if (state->everShown && state->whiteShown) {
                 try { image.Opacity(0.0); } catch (...) {}
             } else {
@@ -1436,8 +1439,8 @@ winrt::fire_and_forget RenderTintedIconAsync(
             if (!state->zeroLogged) {
                 state->zeroLogged = true;
                 std::wstringstream line;
-                line << L"Tray image tint produced an empty bitmap (" << pixelWidth << L"x"
-                     << pixelHeight << L"); retrying later.";
+                line << L"Tray image tint produced an empty bitmap (" << width << L"x"
+                     << height << L"); retrying later.";
                 Log(line.str());
             }
             finish(false);
@@ -1525,40 +1528,16 @@ winrt::fire_and_forget RenderTintedIconAsync(
         } else {
             for (size_t i = 0; i < requiredBytes; i += 4) {
                 const BYTE alpha = sourcePixels[i + 3];
-                if (softwareSource) {
-                    // DEBUG: solid red where source has coverage
-                    targetPixels[i + 0] = 0;
-                    targetPixels[i + 1] = 0;
-                    targetPixels[i + 2] = alpha;
-                    targetPixels[i + 3] = alpha;
-                } else {
-                    targetPixels[i + 0] = alpha;
-                    targetPixels[i + 1] = alpha;
-                    targetPixels[i + 2] = alpha;
-                    targetPixels[i + 3] = alpha;
-                }
+                targetPixels[i + 0] = alpha;
+                targetPixels[i + 1] = alpha;
+                targetPixels[i + 2] = alpha;
+                targetPixels[i + 3] = alpha;
             }
         }
         tinted.Invalidate();
 
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
         const bool shouldLog = !wasShown || static_cast<int>(covered) != state->lastCovered;
-        if (softwareSource && !state->zeroLogged) {
-            const size_t sample = (pixelHeight / 2) * pixelWidth + (pixelWidth / 4);
-            const size_t offset = sample * 4;
-            std::wstringstream diag;
-            diag << L"SoftwareBitmapSource tint diag: kind=" << (state->kind == TintKind::LanguageBadge ? L"badge" : L"silhouette")
-                 << L" mode=" << targetMode << L" src=" << static_cast<int>(sourcePixels[offset])
-                 << L"," << static_cast<int>(sourcePixels[offset + 1]) << L","
-                 << static_cast<int>(sourcePixels[offset + 2]) << L","
-                 << static_cast<int>(sourcePixels[offset + 3])
-                 << L" tinted=" << static_cast<int>(targetPixels[offset])
-                 << L"," << static_cast<int>(targetPixels[offset + 1]) << L","
-                 << static_cast<int>(targetPixels[offset + 2]) << L","
-                 << static_cast<int>(targetPixels[offset + 3])
-                 << L" covered=" << covered << L" redSum=" << redSum << L" alphaSum=" << alphaSum;
-            Log(diag.str());
-        }
         const double base = state->originalOpacityValue;
 
         if (state->kind == TintKind::LanguageBadge) {
