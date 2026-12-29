@@ -1482,15 +1482,31 @@ winrt::fire_and_forget RenderTintedIconAsync(
         //    Light background (targetMode 2): black disc, white glyph ->
         //      premultiplied coverage = red.
         if (state->kind == TintKind::LanguageBadge) {
-            for (size_t i = 0; i < requiredBytes; i += 4) {
-                const BYTE alpha = sourcePixels[i + 3];
-                const BYTE red = (std::min)(sourcePixels[i + 2], alpha);
-                const BYTE value = targetMode == 1
-                    ? static_cast<BYTE>(alpha - red) : red;
-                targetPixels[i + 0] = value;
-                targetPixels[i + 1] = value;
-                targetPixels[i + 2] = value;
-                targetPixels[i + 3] = alpha;
+            // Build BOTH dark and light renditions from the same source pixels
+            // synchronously (16x16 = 256 pixels, microseconds). Caching both
+            // up front lets a background switch crossfade on its very first
+            // frame instead of waiting for a new async render.
+            auto buildBadge = [&](int renderMode) -> WriteableBitmap {
+                WriteableBitmap bitmap(pixelWidth, pixelHeight);
+                BYTE* outPixels = nullptr;
+                if (!GetBufferBytes(bitmap.PixelBuffer(), &outPixels)) return nullptr;
+                for (size_t i = 0; i < requiredBytes; i += 4) {
+                    const BYTE alpha = sourcePixels[i + 3];
+                    const BYTE red = (std::min)(sourcePixels[i + 2], alpha);
+                    const BYTE value = renderMode == 1
+                        ? static_cast<BYTE>(alpha - red) : red;
+                    outPixels[i + 0] = value;
+                    outPixels[i + 1] = value;
+                    outPixels[i + 2] = value;
+                    outPixels[i + 3] = alpha;
+                }
+                bitmap.Invalidate();
+                return bitmap;
+            };
+            state->badgeSources[1] = buildBadge(1);
+            state->badgeSources[2] = buildBadge(2);
+            if (auto cached = state->badgeSources[targetMode].try_as<WriteableBitmap>()) {
+                tinted = cached;
             }
         } else {
             for (size_t i = 0; i < requiredBytes; i += 4) {
@@ -1500,16 +1516,12 @@ winrt::fire_and_forget RenderTintedIconAsync(
                 targetPixels[i + 2] = alpha;
                 targetPixels[i + 3] = alpha;
             }
+            tinted.Invalidate();
         }
-        tinted.Invalidate();
 
         if (state->generation != generation || !modeStillValid()) { finish(false); co_return; }
         const bool shouldLog = !wasShown || static_cast<int>(covered) != state->lastCovered;
         const double base = state->originalOpacityValue;
-
-        // Cache both renditions of the two-tone badge so mode switches never
-        // wait on an async render before they can animate.
-        state->badgeSources[targetMode] = tinted;
         const double visual = SilhouetteVisualFor(targetMode);
 
         if (state->kind == TintKind::LanguageBadge) {
