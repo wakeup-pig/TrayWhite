@@ -1751,6 +1751,13 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
         state->pending = false;
     }
     if (image.ActualWidth() <= 0 || image.ActualHeight() <= 0) return;
+    if (state->kind == TintKind::LanguageBadge && !state->zeroLogged) {
+        std::wstringstream enter;
+        enter << L"LanguageBadge update: mode=" << mode << L" gen=" << state->generation
+              << L" w=" << image.ActualWidth() << L" x=" << image.ActualHeight()
+              << L" readyMode=" << state->readyMode << L" whiteShown=" << state->whiteShown;
+        Log(enter.str());
+    }
     state->pending = true;
     ++state->generation;
     RenderTintedIconAsync(winrt::make_weak(image), state, state->generation, mode);
