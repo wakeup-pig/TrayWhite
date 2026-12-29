@@ -1906,8 +1906,21 @@ void ScanTrayImages(const UIElement& element, int depth, bool inInputIndicator,
                     ContainsInsensitive(frameworkName, L"eartrumpet")) {
                     nextEarTrumpet = true;
                 }
+                // VolumePop rewrites its tray tooltip on every volume change
+                // and drops the "VolumePop · " prefix, leaving only e.g.
+                // "扬声器 (EDIFIER M30): 54%". Match a third-party
+                // NotifyIconView whose tooltip is a volume readout as well.
+                const bool notifyIconView = classText == L"SystemTray.NotifyIconView";
+                const bool volumeReadout = notifyIconView &&
+                    (ContainsInsensitive(accessibleName, L"volumepop") ||
+                     ContainsInsensitive(accessibleName, L"音量") ||
+                     ContainsInsensitive(accessibleName, L"speaker") ||
+                     accessibleName.find(L"扬声器") != std::wstring::npos ||
+                     (accessibleName.find(L"%") != std::wstring::npos &&
+                      accessibleName.find(L"(") != std::wstring::npos));
                 if (ContainsInsensitive(accessibleName, L"volumepop") ||
-                    ContainsInsensitive(frameworkName, L"volumepop")) {
+                    ContainsInsensitive(frameworkName, L"volumepop") ||
+                    volumeReadout) {
                     nextVolumePop = true;
                 }
                 // WeChat-related icons stay original, except the 中/英 glyph
