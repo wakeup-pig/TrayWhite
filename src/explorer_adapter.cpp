@@ -1525,25 +1525,35 @@ winrt::fire_and_forget RenderTintedIconAsync(
         const double visual = SilhouetteVisualFor(targetMode);
 
         if (state->kind == TintKind::LanguageBadge) {
-            const int otherMode = targetMode == 1 ? 2 : 1;
-            winrt::Windows::UI::Xaml::Media::ImageSource oldSource = state->badgeSources[otherMode];
-            if (!oldSource) oldSource = overlay.Source();
-            if (g_textFadeActive && oldSource &&
-                winrt::get_abi(oldSource) != winrt::get_abi(tinted) &&
-                StartBadgeCrossfade(state, oldSource)) {
-                // Shared clock drives both opacities on every composited frame.
+            if (state->fadeActive && state->fadeKind == FadeKind::BadgeCrossfade) {
+                // The cached crossfade was already staged on the first frame of
+                // the background switch. Just keep the overlay bitmap current
+                // and let the shared clock finish the transition untouched.
                 overlay.Source(tinted);
                 overlay.Visibility(Visibility::Visible);
                 image.Opacity(0.0);
-                state->fadeKind = FadeKind::BadgeCrossfade;
-                state->fadeActive = true;
-                AdvanceSharedVisual(NowMs());
             } else {
-                FinishBadgeFade(state);
-                overlay.Source(tinted);
-                overlay.Visibility(Visibility::Visible);
-                overlay.Opacity(base * visual);
-                image.Opacity(base * (1.0 - visual));
+                const int otherMode = targetMode == 1 ? 2 : 1;
+                winrt::Windows::UI::Xaml::Media::ImageSource oldSource =
+                    state->badgeSources[otherMode];
+                if (!oldSource) oldSource = overlay.Source();
+                if (g_textFadeActive && oldSource &&
+                    winrt::get_abi(oldSource) != winrt::get_abi(tinted) &&
+                    StartBadgeCrossfade(state, oldSource)) {
+                    // Shared clock drives both opacities on every composited frame.
+                    overlay.Source(tinted);
+                    overlay.Visibility(Visibility::Visible);
+                    image.Opacity(0.0);
+                    state->fadeKind = FadeKind::BadgeCrossfade;
+                    state->fadeActive = true;
+                    AdvanceSharedVisual(NowMs());
+                } else {
+                    FinishBadgeFade(state);
+                    overlay.Source(tinted);
+                    overlay.Visibility(Visibility::Visible);
+                    overlay.Opacity(base * visual);
+                    image.Opacity(base * (1.0 - visual));
+                }
             }
         } else {
             // Monochrome silhouette: follows the exact same shared clock as
@@ -2143,16 +2153,9 @@ void ClearStaleFadeOverlays(const UIElement& root) {
             }
         } catch (...) {}
     }
-    for (const auto& state : g_tintedIcons) {
-        state->fadeOverlay = nullptr;
-        if (state->fadeKind == FadeKind::BadgeCrossfade) {
-            state->fadeActive = false;
-            state->fadeKind = FadeKind::None;
-            if (auto overlay = state->overlay.get()) {
-                try { overlay.Opacity(state->originalOpacityValue); } catch (...) {}
-            }
-        }
-    }
+    // Tracked crossfades are deliberately left alone: AdvanceSharedVisual and
+    // FinishBadgeFade own their lifetime. Clearing them here cancelled the
+    // crossfade staged at the start of a mode switch.
 }
 
 void RemoveUntrackedOverlays(const UIElement& root) {
@@ -2212,6 +2215,13 @@ void StopCompositionGuard();
 
 void ApplyNativeTrayElements(const UIElement& root, int mode) {
     const double now = NowMs();
+    UIElement tray = FindSystemTrayFrame(root, 0);
+    if (!tray) tray = root;
+    // Remove leftovers from earlier passes BEFORE staging this frame's
+    // crossfade layers. Doing it afterwards wiped out the freshly staged
+    // badge crossfade and left the badge waiting ~300 ms for an async render.
+    RemoveUntrackedOverlays(tray);
+    ClearStaleFadeOverlays(tray);
     if (mode == 0) {
         StopCompositionGuard();
         g_iconViewNamesWatched = false;
@@ -2269,8 +2279,6 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
             if (g_textBrush) UpdateTextBrushColor();
         }
     }
-    UIElement tray = FindSystemTrayFrame(root, 0);
-    if (!tray) tray = root;
     if (mode != 0) {
         g_trayRoot = winrt::make_weak(tray);
     } else {
@@ -2278,8 +2286,6 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
         g_inputIndicatorViews.clear();
         g_inputIndicatorViewsReady = false;
     }
-    RemoveUntrackedOverlays(tray);
-    ClearStaleFadeOverlays(tray);
     int changed = 0;
     ApplyNativeTrayElementsRecursive(tray, 0, mode, false, false, false, false, false, changed);
     if (mode != 0) {

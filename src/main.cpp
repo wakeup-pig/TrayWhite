@@ -837,10 +837,23 @@ void SwapAdaptiveTrayIcon(double whiteLevel) {
     HICON previous = g_adaptiveTrayIcon;
     g_adaptiveTrayIcon = next;
     g_iconWhite = whiteLevel < 0.0 ? 0.0 : (whiteLevel > 1.0 ? 1.0 : whiteLevel);
+    bool modified = false;
     if (g_hwnd && g_trayIconAdded) {
         g_nid.hIcon = next;
         g_nid.uFlags = NIF_ICON;
-        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        modified = Shell_NotifyIconW(NIM_MODIFY, &g_nid) != FALSE;
+    }
+    static double lastLoggedWhite = -1.0;
+    static ULONGLONG lastLogTick = 0;
+    const ULONGLONG tick = GetTickCount64();
+    if (std::abs(g_iconWhite - lastLoggedWhite) > 0.49 ||
+        (tick - lastLogTick > 4000 && std::abs(g_iconWhite - lastLoggedWhite) > 0.01)) {
+        lastLoggedWhite = g_iconWhite;
+        lastLogTick = tick;
+        std::wstringstream line;
+        line << L"Own tray icon whiteLevel=" << std::fixed << std::setprecision(2)
+             << g_iconWhite << L" NIM_MODIFY=" << (modified ? L"ok" : L"skip");
+        Log(line.str());
     }
     RetireTrayIcon(previous);
 }
