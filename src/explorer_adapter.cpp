@@ -1514,9 +1514,10 @@ winrt::fire_and_forget RenderTintedIconAsync(
 
         if (state->kind == TintKind::LanguageBadge) {
             const int otherMode = targetMode == 1 ? 2 : 1;
-            auto oldSource = state->badgeSources[otherMode].get();
+            winrt::Windows::UI::Xaml::Media::ImageSource oldSource = state->badgeSources[otherMode];
             if (!oldSource) oldSource = overlay.Source();
-            if (g_textFadeActive && oldSource && oldSource != tinted &&
+            if (g_textFadeActive && oldSource &&
+                winrt::get_abi(oldSource) != winrt::get_abi(tinted) &&
                 StartBadgeCrossfade(state, oldSource)) {
                 // Shared clock drives both opacities on every composited frame.
                 overlay.Source(tinted);
@@ -2230,8 +2231,10 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
                         if (state->kind != TintKind::LanguageBadge) continue;
                         auto overlay = state->overlay.get();
                         if (!overlay) continue;
-                        auto oldSource = state->badgeSources[previousMode].get();
-                        auto newSource = state->badgeSources[mode].get();
+                        winrt::Windows::UI::Xaml::Media::ImageSource oldSource =
+                            state->badgeSources[previousMode];
+                        winrt::Windows::UI::Xaml::Media::ImageSource newSource =
+                            state->badgeSources[mode];
                         if (oldSource && newSource && StartBadgeCrossfade(state, oldSource)) {
                             overlay.Source(newSource);
                             overlay.Visibility(Visibility::Visible);
