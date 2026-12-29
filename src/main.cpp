@@ -401,9 +401,15 @@ bool AddTrayIcon() {
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.hIcon = g_adaptiveTrayIcon ? g_adaptiveTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
     lstrcpynW(g_nid.szTip, L"TrayWhite", ARRAYSIZE(g_nid.szTip));
-    g_trayIconAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
-    if (g_trayIconAdded) g_iconNeedsSync = true;
-    return g_trayIconAdded;
+    const bool added = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+    // A redundant NIM_ADD (e.g. two TaskbarCreated notifications) can fail
+    // while the icon is already present. Never let that clear a successful
+    // state: doing so would make every later NIM_MODIFY colour update skip.
+    if (added) {
+        g_trayIconAdded = true;
+        g_iconNeedsSync = true;
+    }
+    return added;
 }
 
 // Running the EXE again (or the tray menu) brings the hidden icon back.
@@ -992,7 +998,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (g_taskbarCreatedMessage && msg == g_taskbarCreatedMessage) {
-        if (!g_trayIconHidden) AddTrayIcon();
+        if (!g_trayIconHidden) {
+            // The shell dropped its old tray on restart: clear our state and
+            // let AddTrayIcon (plus the timer fallback) re-register it.
+            Shell_NotifyIconW(NIM_DELETE, &g_nid);
+            g_trayIconAdded = false;
+            AddTrayIcon();
+        }
         // Explorer restarted: previous hooks and adapter state are gone.
         ReleaseExplorerHooks();
         ApplyMode(EffectiveMode());
