@@ -122,7 +122,11 @@ struct SavedForeground {
 };
 std::vector<SavedForeground> g_savedForegrounds;
 SolidColorBrush g_textBrush{ nullptr };
-double g_textVisual = 0.0;  // 0 = black, 1 = white (animated for every text icon)
+// One shared visual clock (0 = black, 1 = white) drives every tray element:
+// text brush, monochrome silhouettes and two-tone badges. Advancing it once
+// per composited frame guarantees all icons change at exactly the same speed
+// and on exactly the same frame.
+double g_textVisual = 0.0;
 double g_textFrom = 0.0;
 double g_textTo = 0.0;
 double g_textFadeStart = 0.0;
@@ -716,6 +720,9 @@ struct TintedIconState {
     double fadeFrom = 0.0;
     double fadeTo = 0.0;
     double fadeStart = 0.0;
+    // Cached dark/light renditions of a two-tone badge so a background switch
+    // can start its crossfade on the very same frame as every other icon.
+    winrt::Windows::UI::Xaml::Media::ImageSource badgeSources[3]{ nullptr, nullptr, nullptr };
 };
 
 std::wstring g_lastTraySummary;
@@ -1147,28 +1154,19 @@ void ApplySilhouetteFrame(const std::shared_ptr<TintedIconState>& state, double 
     }
 }
 
+// Current target visual for a newly rendered silhouette overlay. During a
+// background transition every icon follows the shared clock; between
+// transitions a hot-swapped glyph (flyout open/close) appears immediately so
+// no native dark intermediate frame can leak through.
+double SilhouetteVisualFor(int targetMode) {
+    return g_textFadeActive ? g_textVisual : (targetMode == 1 ? 1.0 : 0.0);
+}
+
 void StartSilhouetteFade(const std::shared_ptr<TintedIconState>& state, double to) {
     const double target = Clamp01(to);
-    if (state->hotRefresh) {
-        // Input-indicator glyphs switch immediately: a slow crossfade from
-        // the native dark glyph would show a black "×" on grey backgrounds.
-        ApplySilhouetteFrame(state, target);
-        state->whiteShown = target >= 0.5;
-        state->readyMode = target >= 0.5 ? 1 : 0;
-        return;
-    }
-    state->fadeKind = FadeKind::Silhouette;
-    state->fadeFrom = state->visualWhite;
-    state->fadeTo = target;
-    state->fadeStart = NowMs();
-    state->fadeActive = std::abs(target - state->visualWhite) > 0.001;
-    if (!state->fadeActive) {
-        ApplySilhouetteFrame(state, target);
-        state->whiteShown = target >= 0.5;
-        state->readyMode = target >= 0.5 ? 1 : 0;
-        return;
-    }
-    EnsureAnimTimer();
+    ApplySilhouetteFrame(state, target);
+    state->whiteShown = target >= 0.5;
+    state->readyMode = target >= 0.5 ? 1 : 0;
 }
 
 // Creates a temporary sibling above the main overlay holding the previous
@@ -1216,68 +1214,43 @@ void FinishBadgeFade(const std::shared_ptr<TintedIconState>& state) {
     }
 }
 
-// One tick of the colour transition: eased interpolation for every text
-// element (via the shared brush), silhouette overlay and badge crossfade.
+// Advances the single shared transition and applies the exact same eased
+// value to every text element, silhouette overlay and badge crossfade on the
+// same frame. Called from CompositionTarget::Rendering (vsync) and as a
+// dispatcher-timer fallback.
+void AdvanceSharedVisual(double now) {
+    if (!g_textFadeActive) return;
+    const double p = Clamp01((now - g_textFadeStart) / kFadeDurationMs);
+    const double eased = EaseOutCubic(p);
+    g_textVisual = g_textFrom + (g_textTo - g_textFrom) * eased;
+    const bool done = p >= 1.0;
+    if (done) {
+        g_textVisual = g_textTo;
+        g_textFadeActive = false;
+    }
+    UpdateTextBrushColor();
+
+    std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
+    for (const auto& state : snapshot) {
+        if (state->kind == TintKind::Silhouette) {
+            ApplySilhouetteFrame(state, g_textVisual);
+        } else if (state->fadeActive && state->fadeKind == FadeKind::BadgeCrossfade) {
+            auto overlay = state->overlay.get();
+            auto fade = state->fadeOverlay.get();
+            const double base = state->originalOpacityValue;
+            // Overlay holds the new mode's bitmap, fade layer the previous one.
+            // Both opacities always add up to base and follow the same eased value.
+            const double newAlpha = g_textTo > 0.5 ? g_textVisual : 1.0 - g_textVisual;
+            if (overlay) overlay.Opacity(base * newAlpha);
+            if (fade) fade.Opacity(base * (1.0 - newAlpha));
+            if (done) FinishBadgeFade(state);
+        }
+    }
+    if (done) StopAnimTimer();
+}
+
 void OnAnimationTick() {
-    try {
-        const double now = NowMs();
-        bool any = false;
-
-        if (g_textFadeActive) {
-            const double p = Clamp01((now - g_textFadeStart) / kFadeDurationMs);
-            g_textVisual = g_textFrom + (g_textTo - g_textFrom) * EaseOutCubic(p);
-            if (p >= 1.0) {
-                g_textVisual = g_textTo;
-                g_textFadeActive = false;
-            }
-            UpdateTextBrushColor();
-            if (g_textFadeActive) any = true;
-        }
-
-        std::vector<std::shared_ptr<TintedIconState>> snapshot = g_tintedIcons;
-        for (const auto& state : snapshot) {
-            if (!state->fadeActive) continue;
-            const double p = Clamp01((now - state->fadeStart) / kFadeDurationMs);
-            const double eased = EaseOutCubic(p);
-            if (state->fadeKind == FadeKind::Silhouette) {
-                const double w = state->fadeFrom + (state->fadeTo - state->fadeFrom) * eased;
-                ApplySilhouetteFrame(state, w);
-                if (p >= 1.0) {
-                    const double to = state->fadeTo;
-                    state->fadeActive = false;
-                    state->fadeKind = FadeKind::None;
-                    state->visualWhite = to;
-                    if (to >= 0.5) {
-                        state->whiteShown = true;
-                        state->readyMode = 1;
-                        ApplySilhouetteFrame(state, 1.0);
-                    } else {
-                        state->whiteShown = false;
-                        state->readyMode = 0;
-                        state->lastHash = 0;
-                        ApplySilhouetteFrame(state, 0.0);
-                    }
-                } else {
-                    any = true;
-                }
-            } else if (state->fadeKind == FadeKind::BadgeCrossfade) {
-                auto overlay = state->overlay.get();
-                auto fade = state->fadeOverlay.get();
-                const double base = state->originalOpacityValue;
-                if (overlay) overlay.Opacity(base * eased);
-                if (fade) fade.Opacity(base * (1.0 - eased));
-                if (p >= 1.0) {
-                    if (overlay) overlay.Opacity(base);
-                    RemoveFadeOverlay(state);
-                    state->fadeActive = false;
-                    state->fadeKind = FadeKind::None;
-                } else {
-                    any = true;
-                }
-            }
-        }
-        if (!any && !g_textFadeActive) StopAnimTimer();
-    } catch (...) {}
+    try { AdvanceSharedVisual(NowMs()); } catch (...) {}
 }
 
 winrt::fire_and_forget RenderTintedIconAsync(
@@ -1320,11 +1293,6 @@ winrt::fire_and_forget RenderTintedIconAsync(
         // is made renderable underneath, so a refresh never blanks the icon.
         const bool wasShown = state->whiteShown && state->readyMode == targetMode;
         auto oldOverlay = state->overlay.get();
-        // A badge that is already showing the opposite colour rendition is
-        // crossfaded from its old bitmap; the original must be renderable
-        // underneath (RenderAsync ignores an Opacity 0 source).
-        const bool badgeSwitching = state->kind == TintKind::LanguageBadge && state->whiteShown &&
-            state->everShown && state->readyMode != targetMode && oldOverlay && oldOverlay.Source();
         // A freshly detected input-indicator glyph is hidden while its white
         // bitmap renders; restore the original only if no overlay was shown.
         auto restoreOnFailure = [&]() {
@@ -1448,7 +1416,10 @@ winrt::fire_and_forget RenderTintedIconAsync(
         // changes their weight, so leave the native rendering untouched.
         const bool nativeWhite = silhouette && alphaSum > 0 &&
             redSum * 10 >= alphaSum * 6;
-        if (nativeWhite && targetMode == 1) {
+        // During a shared background transition keep driving our own overlay
+        // even for glyphs Explorer draws natively white, so they fade in at
+        // the same rate as the rest of the tray.
+        if (nativeWhite && targetMode == 1 && !g_textFadeActive) {
             if (state->fadeActive) {
                 state->fadeActive = false;
                 state->fadeKind = FadeKind::None;
@@ -1483,11 +1454,12 @@ winrt::fire_and_forget RenderTintedIconAsync(
             // Same glyph as before: leave the existing bitmap untouched.
             if (overlay.Visibility() != Visibility::Visible) overlay.Visibility(Visibility::Visible);
             if (state->kind == TintKind::LanguageBadge) {
-                if (!state->fadeActive) overlay.Opacity(state->originalOpacityValue);
+                if (!g_textFadeActive && !state->fadeActive) {
+                    overlay.Opacity(state->originalOpacityValue);
+                }
                 image.Opacity(0.0);
-            } else if (!state->fadeActive) {
-                state->visualWhite = 1.0;
-                ApplySilhouetteFrame(state, 1.0);
+            } else if (!g_textFadeActive) {
+                ApplySilhouetteFrame(state, SilhouetteVisualFor(targetMode));
             }
             finish(true);
             co_return;
@@ -1535,79 +1507,46 @@ winrt::fire_and_forget RenderTintedIconAsync(
         const bool shouldLog = !wasShown || static_cast<int>(covered) != state->lastCovered;
         const double base = state->originalOpacityValue;
 
+        // Cache both renditions of the two-tone badge so mode switches never
+        // wait on an async render before they can animate.
+        state->badgeSources[targetMode] = tinted;
+        const double visual = SilhouetteVisualFor(targetMode);
+
         if (state->kind == TintKind::LanguageBadge) {
-            if (state->fadeActive && state->fadeKind == FadeKind::BadgeCrossfade) {
-                FinishBadgeFade(state);
-            }
-            const bool modeChanged = badgeSwitching || (wasShown && state->readyMode != targetMode);
-            const auto oldSource = overlay.Source();
-            if (modeChanged && oldSource && StartBadgeCrossfade(state, oldSource)) {
+            const int otherMode = targetMode == 1 ? 2 : 1;
+            auto oldSource = state->badgeSources[otherMode].get();
+            if (!oldSource) oldSource = overlay.Source();
+            if (g_textFadeActive && oldSource && oldSource != tinted &&
+                StartBadgeCrossfade(state, oldSource)) {
+                // Shared clock drives both opacities on every composited frame.
                 overlay.Source(tinted);
                 overlay.Visibility(Visibility::Visible);
-                overlay.Opacity(0.0);
                 image.Opacity(0.0);
                 state->fadeKind = FadeKind::BadgeCrossfade;
-                state->fadeFrom = 0.0;
-                state->fadeTo = 1.0;
-                state->fadeStart = NowMs();
                 state->fadeActive = true;
-                EnsureAnimTimer();
+                AdvanceSharedVisual(NowMs());
             } else {
+                FinishBadgeFade(state);
                 overlay.Source(tinted);
                 overlay.Visibility(Visibility::Visible);
-                overlay.Opacity(base);
-                image.Opacity(0.0);
-            }
-            state->lastHash = hash;
-            state->lastWidth = pixelWidth;
-            state->lastHeight = pixelHeight;
-            state->lastCovered = static_cast<int>(covered);
-            state->whiteShown = true;
-            state->readyMode = targetMode;
-            state->everShown = true;
-            state->visualWhite = targetMode == 1 ? 1.0 : 0.0;
-        } else if (!wasShown && state->everShown) {
-            // Returning from the dark rendition: fade the white glyph in over
-            // the original instead of snapping.
-            overlay.Source(tinted);
-            overlay.Visibility(Visibility::Visible);
-            overlay.Opacity(0.0);
-            image.Opacity(base);
-            state->whiteShown = true;
-            state->readyMode = 1;
-            state->visualWhite = 0.0;
-            state->lastHash = hash;
-            state->lastWidth = pixelWidth;
-            state->lastHeight = pixelHeight;
-            state->lastCovered = static_cast<int>(covered);
-            StartSilhouetteFade(state, 1.0);
-        } else if (wasShown) {
-            // In-place glyph change while already white: swap pixels at once.
-            overlay.Source(tinted);
-            overlay.Visibility(Visibility::Visible);
-            state->lastHash = hash;
-            state->lastWidth = pixelWidth;
-            state->lastHeight = pixelHeight;
-            state->lastCovered = static_cast<int>(covered);
-            if (!state->fadeActive) {
-                state->visualWhite = 1.0;
-                ApplySilhouetteFrame(state, 1.0);
+                overlay.Opacity(base * visual);
+                image.Opacity(base * (1.0 - visual));
             }
         } else {
-            // First time this icon is tinted: show it straight away.
+            // Monochrome silhouette: follows the exact same shared clock as
+            // text and badges; same-mode glyph hot swaps appear immediately.
             overlay.Source(tinted);
             overlay.Visibility(Visibility::Visible);
-            overlay.Opacity(base);
-            image.Opacity(0.0);
-            state->lastHash = hash;
-            state->lastWidth = pixelWidth;
-            state->lastHeight = pixelHeight;
-            state->lastCovered = static_cast<int>(covered);
-            state->whiteShown = true;
-            state->readyMode = 1;
+            ApplySilhouetteFrame(state, visual);
+            state->whiteShown = visual >= 0.5;
+            state->readyMode = visual >= 0.5 ? targetMode : 0;
             state->everShown = true;
-            state->visualWhite = 1.0;
         }
+        state->lastHash = hash;
+        state->lastWidth = pixelWidth;
+        state->lastHeight = pixelHeight;
+        state->lastCovered = static_cast<int>(covered);
+        state->visualWhite = visual;
         finish(true);
         if (shouldLog) {
             std::wstringstream line;
@@ -1659,10 +1598,11 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
     } else if (hotRefresh) {
         state->hotRefresh = true;
     }
-    if (mode == 1 && kind == TintKind::Silhouette &&
+    if (mode == 1 && kind == TintKind::Silhouette && !g_textFadeActive &&
         state->originalOpacityValue > 0.01) {
         // Hide the native dark glyph as soon as it appears (flyout open or
         // close), before the async white silhouette is ready: no black frame.
+        // During a background transition the shared clock crossfades both.
         try { image.Opacity(0.0); } catch (...) {}
     }
 
@@ -1677,7 +1617,7 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
             ++state->generation;
             state->pending = false;
         }
-        if (mode == 1 && state->kind == TintKind::Silhouette && source) {
+        if (mode == 1 && state->kind == TintKind::Silhouette && !g_textFadeActive && source) {
             // Explorer just swapped in a fresh native glyph (e.g. the dark
             // "英" on flyout close). Hide it synchronously before its first
             // frame is composed; the white overlay stays visible until the
@@ -1686,9 +1626,10 @@ void UpdateTintedIcon(const Image& image, int mode, bool hotRefresh = false,
         }
     }
 
-    if (mode == 2 && state->kind == TintKind::Silhouette) {
+    if (mode == 2 && state->kind == TintKind::Silhouette && !g_textFadeActive) {
         // Light background: the untouched original icon is already dark
         // enough; only the language badge needs an explicit dark re-render.
+        // While a shared transition is running, let it fade smoothly instead.
         if (state->pending) {
             ++state->generation;
             state->pending = false;
@@ -2093,6 +2034,9 @@ void EnsureCompositionGuard() {
         g_renderingToken = winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(
             [](const auto&, const auto&) {
                 if (g_nativeTrayMode == 1 || g_nativeTrayMode == 2) {
+                    // Advance the shared transition once per composited frame
+                    // (vsync) so every icon changes on the exact same frame.
+                    AdvanceSharedVisual(NowMs());
                     SyncInputIndicatorNow(g_nativeTrayMode);
                 }
             });
@@ -2154,7 +2098,9 @@ void CollectStaleFadeOverlays(const UIElement& element, int depth,
         if (framework) {
             const std::wstring name(framework.Name().c_str());
             if (name == L"TrayWhiteImageTintFade") {
-                stale.push_back(framework);
+                // Leave tracked crossfade layers alone: removing one mid-frame
+                // would snap the badge while other icons are still animating.
+                if (!IsTrackedOverlay(framework)) stale.push_back(framework);
                 return;
             }
         }
@@ -2262,65 +2208,42 @@ void ApplyNativeTrayElements(const UIElement& root, int mode) {
     } else {
         EnsureCompositionGuard();
         const double target = mode == 1 ? 1.0 : 0.0;
-        if (g_lastVisualMode != mode) {
-            if (g_lastVisualMode == 0) {
+        const int previousMode = g_lastVisualMode;
+        if (previousMode != mode) {
+            if (previousMode == 0) {
                 // First apply after starting: show the target colour at once.
                 g_textVisual = target;
                 g_textFrom = target;
                 g_textTo = target;
                 g_textFadeActive = false;
             } else {
-                // Ease every text element from the currently displayed level
-                // to the new colour instead of snapping.
+                // One shared clock for every tray element: text, silhouettes
+                // and the two-tone badge all follow this exact same curve.
                 g_textFrom = g_textVisual;
                 g_textTo = target;
                 g_textFadeStart = now;
                 g_textFadeActive = std::abs(g_textTo - g_textFrom) > 0.001;
-                if (g_textFadeActive) EnsureAnimTimer();
+                if (g_textFadeActive) {
+                    // Pre-stage cached badge renditions so the crossfade
+                    // begins on the first frame, without an async render delay.
+                    for (const auto& state : g_tintedIcons) {
+                        if (state->kind != TintKind::LanguageBadge) continue;
+                        auto overlay = state->overlay.get();
+                        if (!overlay) continue;
+                        auto oldSource = state->badgeSources[previousMode].get();
+                        auto newSource = state->badgeSources[mode].get();
+                        if (oldSource && newSource && StartBadgeCrossfade(state, oldSource)) {
+                            overlay.Source(newSource);
+                            overlay.Visibility(Visibility::Visible);
+                            state->fadeKind = FadeKind::BadgeCrossfade;
+                            state->fadeActive = true;
+                        }
+                    }
+                    EnsureAnimTimer();
+                    AdvanceSharedVisual(now);
+                }
             }
             if (g_textBrush) UpdateTextBrushColor();
-            if (mode == 2) {
-                // Fade the white silhouette overlays out over the originals.
-                for (const auto& state : g_tintedIcons) {
-                    if (state->kind != TintKind::Silhouette) continue;
-                    auto overlay = state->overlay.get();
-                    if (!state->whiteShown || !overlay || !overlay.Source()) continue;
-                    if (state->fadeActive) {
-                        if (state->fadeKind == FadeKind::Silhouette && state->fadeTo > 0.5) {
-                            state->fadeFrom = state->visualWhite;
-                            state->fadeTo = 0.0;
-                            state->fadeStart = now;
-                        }
-                        continue;
-                    }
-                    if (state->visualWhite <= 0.001) state->visualWhite = 1.0;
-                    StartSilhouetteFade(state, 0.0);
-                }
-            } else if (mode == 1) {
-                // Returning to the dark background: bring the white silhouette
-                // overlays back right away with the same eased fade, using
-                // their retained bitmap while Explorer's fresh render catches
-                // up, so every icon starts moving on the same frame.
-                for (const auto& state : g_tintedIcons) {
-                    if (state->kind != TintKind::Silhouette) continue;
-                    auto overlay = state->overlay.get();
-                    if (!state->everShown || !overlay || !overlay.Source()) continue;
-                    if (state->fadeActive) {
-                        if (state->fadeKind == FadeKind::Silhouette && state->fadeTo < 0.5) {
-                            state->fadeFrom = state->visualWhite;
-                            state->fadeTo = 1.0;
-                            state->fadeStart = now;
-                            state->whiteShown = true;
-                            state->readyMode = 1;
-                        }
-                        continue;
-                    }
-                    if (state->whiteShown && state->visualWhite >= 0.999) continue;
-                    state->whiteShown = true;
-                    state->readyMode = 1;
-                    StartSilhouetteFade(state, 1.0);
-                }
-            }
             g_lastVisualMode = mode;
         } else if (!g_textFadeActive) {
             // Keep the shared brush at the steady target colour for any text
