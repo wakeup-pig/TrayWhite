@@ -76,6 +76,10 @@ double g_iconFrom = 1.0;
 double g_iconTo = 1.0;
 double g_iconFadeStart = 0.0;
 bool g_iconFading = false;
+// Explorer may still hold a reference to an HICON briefly after NIM_MODIFY;
+// destroying it immediately makes the tray keep showing a stale icon.
+struct RetiredTrayIcon { HICON icon; double retiredAt; };
+std::vector<RetiredTrayIcon> g_retiredTrayIcons;
 ULONGLONG g_launchTick = 0;
 bool g_startupLaunch = false;
 bool g_explorerHooked = false;
@@ -796,7 +800,10 @@ HICON CreateAdaptiveTrayIcon(double whiteLevel) {
         bgra[i * 4 + 3] = coverage[i];
     }
 
-    HBITMAP maskBitmap = CreateBitmap(kSize, kSize, 1, 1, nullptr);
+    // Initialise the AND mask to 0 (opaque); transparency comes from the
+    // 32-bit alpha channel in the colour DIB.
+    std::vector<BYTE> maskBits((kSize * kSize + 7) / 8, 0);
+    HBITMAP maskBitmap = CreateBitmap(kSize, kSize, 1, 1, maskBits.data());
     ICONINFO iconInfo{};
     iconInfo.fIcon = TRUE;
     iconInfo.hbmMask = maskBitmap;
@@ -807,6 +814,21 @@ HICON CreateAdaptiveTrayIcon(double whiteLevel) {
     DeleteDC(memory);
     ReleaseDC(nullptr, screen);
     return icon;
+}
+
+void RetireTrayIcon(HICON icon) {
+    if (!icon) return;
+    g_retiredTrayIcons.push_back({ icon, NowMs() });
+    // Keep retired icons alive for 3 s so Explorer never renders a freed HICON.
+    const double now = NowMs();
+    for (auto it = g_retiredTrayIcons.begin(); it != g_retiredTrayIcons.end();) {
+        if (now - it->retiredAt > 3000.0) {
+            DestroyIcon(it->icon);
+            it = g_retiredTrayIcons.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void SwapAdaptiveTrayIcon(double whiteLevel) {
@@ -820,7 +842,7 @@ void SwapAdaptiveTrayIcon(double whiteLevel) {
         g_nid.uFlags = NIF_ICON;
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     }
-    if (previous) DestroyIcon(previous);
+    RetireTrayIcon(previous);
 }
 
 void UpdateAdaptiveTrayIcon(Mode mode) {
@@ -1050,6 +1072,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyIcon(g_adaptiveTrayIcon);
             g_adaptiveTrayIcon = nullptr;
         }
+        for (const auto& retired : g_retiredTrayIcons) DestroyIcon(retired.icon);
+        g_retiredTrayIcons.clear();
         PostQuitMessage(0);
         return 0;
     }
