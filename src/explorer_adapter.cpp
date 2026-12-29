@@ -1335,17 +1335,11 @@ winrt::fire_and_forget RenderTintedIconAsync(
         };
 
         // Read the glyph from an off-screen probe clone first (v35 technique:
-        // never disturbs the live Image). Some Windows 11 SoftwareBitmapSource
-        // glyphs render blank in that clone; for those, fall back to rendering
-        // the live Image while our existing overlay masks the native colours.
+        // never disturbs the live Image). Some sources (SoftwareBitmapSource
+        // IME glyphs, and VolumePop's live-updated WriteableBitmap) render
+        // blank in that clone; for those, fall back to rendering the live
+        // Image while our existing overlay masks the native colours.
         const auto imageSource = image.Source();
-        bool softwareSource = false;
-        if (imageSource) {
-            try {
-                softwareSource = winrt::get_class_name(imageSource) ==
-                    L"Windows.UI.Xaml.Media.Imaging.SoftwareBitmapSource";
-            } catch (...) {}
-        }
 
         winrt::Windows::Storage::Streams::IBuffer sourceBuffer{ nullptr };
         BYTE* sourcePixels = nullptr;
@@ -1404,7 +1398,7 @@ winrt::fire_and_forget RenderTintedIconAsync(
             } catch (...) { havePixels = false; }
         }
 
-        if (!havePixels && softwareSource) {
+        if (!havePixels && imageSource) {
             const double savedOpacity = image.Opacity();
             struct OpacityGuard {
                 winrt::weak_ref<Image> weak;
