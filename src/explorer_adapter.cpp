@@ -1540,8 +1540,10 @@ winrt::fire_and_forget RenderTintedIconAsync(
             overlay.Visibility(Visibility::Visible);
             ApplySilhouetteFrame(state, visual);
         }
-        state->whiteShown = visual >= 0.5;
-        state->readyMode = visual >= 0.5 ? targetMode : 0;
+        // Overlay is the active rendition for targetMode in both light and
+        // dark modes; shared visual controls its opacity.
+        state->whiteShown = true;
+        state->readyMode = targetMode;
         state->everShown = true;
         state->lastHash = hash;
         state->lastWidth = pixelWidth;
